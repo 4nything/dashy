@@ -72,7 +72,10 @@ fn main() {
         let redraw = redraw.clone();
         let reg = registry.clone();
         app.on_key(move |text, ctrl, shift, alt| {
-            if let Some(bytes) = term::encode_key(&text, ctrl, shift, alt, &state.lock().unwrap()) {
+            // The guard must drop before the next lock: holding it across the
+            // `if let` body deadlocked the UI thread on the second lock().
+            let bytes = term::encode_key(&text, ctrl, shift, alt, &state.lock().unwrap());
+            if let Some(bytes) = bytes {
                 let _ = reg.write("t", &bytes);
                 state.lock().unwrap().scroll_to_bottom();
                 redraw();
