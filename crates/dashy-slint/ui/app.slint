@@ -11,7 +11,8 @@ export component App inherits Window {
     callback resized(length, length);
     callback scrolled(float);
 
-    FocusScope {
+    fs := FocusScope {
+        init => { self.focus(); }
         key-pressed(e) => {
             root.key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
             accept
@@ -24,6 +25,7 @@ export component App inherits Window {
             changed height => { root.resized(self.width, self.height); }
         }
         TouchArea {
+            clicked => { fs.focus(); }
             scroll-event(e) => {
                 root.scrolled(e.delta-y / 1px);
                 accept
