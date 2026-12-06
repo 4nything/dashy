@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
@@ -55,17 +57,18 @@ pub struct TermState {
     ascent: f32,
     px: f32,
     scale: f32,
+    font_px: f32,
+    area: (f32, f32),
 }
 
 impl TermState {
     pub fn new(registry: PtyRegistry, id: String) -> Self {
-        // ponytail: system Consolas for the spike; embed JetBrains Mono (OFL ttf) in the real build.
-        let path = std::env::var("DASHY_FONT").unwrap_or_else(|_| "C:\\Windows\\Fonts\\consola.ttf".into());
-        let font = fontdue::Font::from_bytes(
-            std::fs::read(&path).unwrap_or_else(|e| panic!("font {path}: {e}")),
-            fontdue::FontSettings::default(),
-        )
-        .unwrap();
+        // JetBrains Mono (SIL OFL, see assets/OFL.txt) is embedded; DASHY_FONT overrides it.
+        let bytes = match std::env::var("DASHY_FONT") {
+            Ok(path) => std::fs::read(&path).unwrap_or_else(|e| panic!("font {path}: {e}")),
+            Err(_) => include_bytes!("../assets/JetBrainsMono-Regular.ttf").to_vec(),
+        };
+        let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).unwrap();
         let mut s = Self {
             term: Term::new(
                 Config { scrolling_history: 5000, ..Config::default() },
@@ -80,6 +83,8 @@ impl TermState {
             ascent: 0.0,
             px: FONT_PX,
             scale: 1.0,
+            font_px: FONT_PX,
+            area: (0.0, 0.0),
         };
         s.measure(1.0);
         s
@@ -87,7 +92,7 @@ impl TermState {
 
     fn measure(&mut self, scale: f32) {
         self.scale = scale;
-        self.px = FONT_PX * scale;
+        self.px = self.font_px * scale;
         self.glyphs.clear();
         let lm = self.font.horizontal_line_metrics(self.px).unwrap();
         self.cell_w = self.font.metrics('M', self.px).advance_width.round().max(1.0);
@@ -106,6 +111,7 @@ impl TermState {
 
     /// Resize to a physical-pixel area; returns the new (cols, rows) if changed.
     pub fn resize(&mut self, w: f32, h: f32) -> Option<(usize, usize)> {
+        self.area = (w, h);
         let cols = ((w / self.cell_w) as usize).max(2);
         let rows = ((h / self.cell_h) as usize).max(1);
         if cols == self.cols() && rows == self.rows() {
@@ -121,6 +127,49 @@ impl TermState {
         if lines != 0 {
             self.term.scroll_display(Scroll::Delta(lines));
         }
+    }
+
+    /// Ctrl +/-/0: change this terminal's font size; returns the new grid size.
+    pub fn zoom(&mut self, delta: f32) -> Option<(usize, usize)> {
+        self.font_px = if delta == 0.0 { FONT_PX } else { (self.font_px + delta).clamp(8.0, 40.0) };
+        self.measure(self.scale);
+        let (w, h) = self.area;
+        self.resize(w, h)
+    }
+
+    fn point_at(&self, x: f32, y: f32) -> (Point, Side) {
+        let col = ((x / self.cell_w).max(0.0) as usize).min(self.cols().saturating_sub(1));
+        let row = ((y / self.cell_h).max(0.0) as usize).min(self.rows().saturating_sub(1));
+        let side = if x / self.cell_w - col as f32 > 0.5 { Side::Right } else { Side::Left };
+        let line = row as i32 - self.term.grid().display_offset() as i32;
+        (Point::new(Line(line), Column(col)), side)
+    }
+
+    /// Mouse selection. phase: 0 down, 1 move, 2 up. x/y physical px.
+    pub fn pointer(&mut self, phase: i32, x: f32, y: f32) {
+        let (pt, side) = self.point_at(x, y);
+        match phase {
+            0 => self.term.selection = Some(Selection::new(SelectionType::Simple, pt, side)),
+            1 => {
+                if let Some(sel) = self.term.selection.as_mut() {
+                    sel.update(pt, side);
+                }
+            }
+            _ => {
+                // A click without a drag selects nothing.
+                if self.term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+                    self.term.selection = None;
+                }
+            }
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|s| !s.is_empty())
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -167,6 +216,7 @@ impl TermState {
         let content = self.term.renderable_content();
         let offset = content.display_offset as i32;
         let cursor = content.cursor.point;
+        let selection = content.selection;
         let cells: Vec<_> = content
             .display_iter
             .map(|c| (c.point, c.c, c.fg, c.bg, c.flags))
@@ -187,6 +237,9 @@ impl TermState {
                 std::mem::swap(&mut f, &mut b);
             }
             let is_cursor = show_cursor && cursor.line == pt.line && cursor.column == pt.column;
+            if selection.is_some_and(|r| r.contains(pt)) {
+                b = [0x4a, 0x3a, 0x80];
+            }
             if is_cursor {
                 b = CURSOR;
                 f = BG;

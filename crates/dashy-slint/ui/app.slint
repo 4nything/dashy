@@ -10,6 +10,7 @@ export component App inherits Window {
     callback key(string, bool, bool, bool);
     callback resized(length, length);
     callback scrolled(float);
+    callback pointer(int, length, length);
 
     fs := FocusScope {
         init => { self.focus(); }
@@ -25,7 +26,12 @@ export component App inherits Window {
             changed height => { root.resized(self.width, self.height); }
         }
         TouchArea {
-            clicked => { fs.focus(); }
+            mouse-cursor: text;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) { fs.focus(); root.pointer(0, self.mouse-x, self.mouse-y); }
+                else if (e.kind == PointerEventKind.up) { root.pointer(2, self.mouse-x, self.mouse-y); }
+                else if (e.kind == PointerEventKind.move) { root.pointer(1, self.mouse-x, self.mouse-y); }
+            }
             scroll-event(e) => {
                 root.scrolled(e.delta-y / 1px);
                 accept
