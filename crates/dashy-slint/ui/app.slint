@@ -142,8 +142,8 @@ export component App inherits Window {
                         vertical-alignment: center;
                     }
                     Flickable {
-                        viewport-height: rows-col.preferred-height;
-                        rows-col := VerticalLayout {
+                        VerticalLayout {
+                            alignment: LayoutAlignment.start;
                             spacing: 2px;
                             for r[i] in root.rows: SideRow {
                                 data: r;
@@ -158,8 +158,7 @@ export component App inherits Window {
                 padding-right: 10px;
                 padding-bottom: 10px;
                 spacing: 10px;
-                if root.has-service: HorizontalLayout {
-                    height: 44px;
+                Rectangle { height: root.has-service ? 44px : 0px; if root.has-service: HorizontalLayout {
                     spacing: 10px;
                     HorizontalLayout {
                         spacing: 10px;
@@ -190,17 +189,18 @@ export component App inherits Window {
                         Btn { label: "■  Stop"; fill: Theme.danger-bg; fg: Theme.danger; clicked => { root.stop(); } }
                         Btn { label: "▯▯  Split"; clicked => { root.split(); } }
                     }
-                }
-                if !root.has-service: Text {
-                    text: "Select a service";
-                    color: Theme.text-faint;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                } }
+                Rectangle {
                     vertical-stretch: 1;
-                }
-                if root.has-service: HorizontalLayout {
+                    Text {
+                        visible: !root.has-service;
+                        text: "Select a service";
+                        color: Theme.text-faint;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if root.has-service: HorizontalLayout {
                     spacing: 8px;
-                    vertical-stretch: 1;
                     for p[i] in root.panes: Rectangle {
                         background: Theme.term-bg;
                         border-radius: 8px;
@@ -241,7 +241,6 @@ export component App inherits Window {
                                     image-rendering: pixelated;
                                     changed width => { root.pane-resized(i, self.width, self.height); }
                                     changed height => { root.pane-resized(i, self.width, self.height); }
-                                    init => { root.pane-resized(i, self.width, self.height); }
                                 }
                                 TouchArea {
                                     mouse-cursor: text;
@@ -263,6 +262,7 @@ export component App inherits Window {
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
