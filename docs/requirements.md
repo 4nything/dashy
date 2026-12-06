@@ -3,7 +3,7 @@
 Fuente: feedback de Luca (2026-12-06). **Mantener igual**: botón Split, ruta del servicio, comando que corre, tag de estado (running/stopped/...).
 
 ## Diseño
-- Una sola fuente en toda la app (UI + terminal). Pendiente de elegir (opciones en el .pen: JetBrains Mono, IBM Plex Mono, Source Code Pro); provisoria: JetBrains Mono. Paleta: grises neutros (sin azul).
+- Una sola fuente en toda la app (UI + terminal). JetBrains Mono (elegida por Luca). Paleta: grises neutros (sin azul).
 - Jerarquía clara en dropdowns/menús.
 - Modales opacos (hoy tienen transparencia y se ve lo de atrás).
 - Indicador claro de terminal activa (el borde que ya existe en splits funciona bien; extenderlo a todos los casos, también al cambiar de terminal).
