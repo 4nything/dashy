@@ -28,7 +28,7 @@
 Sí, usaría pen: diseñar las pantallas en un `.pen` (sidebar, vista de grupo con splits, diálogos, tema de terminal, tokens de color/tipografía/espaciado) y traducirlo a `.slint`. Slint no importa .pen, así que los tokens van a un `global Theme` y el diseño se porta a mano. Orden: rediseño en pen antes de la Fase 3 (UI estática), así se construye una sola vez. La Fase 1 (spike de terminal) no depende del diseño y arranca ya.
 
 ## Decisiones que necesito de vos
-- ¿Licencia Slint OK? (GPLv3 / royalty-free con atribución / comercial; el repo es MIT.)
+- Licencia: Slint royalty-free con atribución "Made with Slint" (decidido por Luca; vale para Dashy y Talkium).
 - ¿Renderer: `femtovg` (GPU) o `skia`? Para el spike usaría el por defecto (femtovg) y pruebo.
 - ¿Mantengo Tauri en paralelo hasta paridad (yo recomiendo sí, en rama), o corte directo?
 - ¿Solo Windows (como hoy: shell `cmd`) o apuntamos a multiplataforma?
