@@ -72,10 +72,10 @@ pub struct TermState {
 impl TermState {
     pub fn new(registry: PtyRegistry) -> Self {
         let pty_id = Arc::new(Mutex::new(String::new()));
-        // JetBrains Mono (SIL OFL, see assets/OFL.txt) is embedded; DASHY_FONT overrides it.
+        // Cascadia Mono (SIL OFL, see assets/OFL.txt) is embedded; DASHY_FONT overrides it.
         let bytes = match std::env::var("DASHY_FONT") {
             Ok(path) => std::fs::read(&path).unwrap_or_else(|e| panic!("font {path}: {e}")),
-            Err(_) => include_bytes!("../assets/JetBrainsMono-Regular.ttf").to_vec(),
+            Err(_) => include_bytes!("../assets/CascadiaMono-Regular.ttf").to_vec(),
         };
         let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).unwrap();
         let mut s = Self {
@@ -168,7 +168,10 @@ impl TermState {
     }
 
     /// Resize to a physical-pixel area; returns the new (cols, rows) if changed.
-    pub fn resize(&mut self, w: f32, h: f32) -> Option<(usize, usize)> {
+    pub fn resize(&mut self, w: f32, h: f32, scale: f32) -> Option<(usize, usize)> {
+        if (scale - self.scale).abs() > f32::EPSILON {
+            self.measure(scale);
+        }
         self.area = (w, h);
         let cols = ((w / self.cell_w) as usize).max(2);
         let rows = ((h / self.cell_h) as usize).max(1);
@@ -192,7 +195,7 @@ impl TermState {
         self.font_px = if delta == 0.0 { FONT_PX } else { (self.font_px + delta).clamp(8.0, 40.0) };
         self.measure(self.scale);
         let (w, h) = self.area;
-        self.resize(w, h)
+        self.resize(w, h, self.scale)
     }
 
     fn point_at(&self, x: f32, y: f32) -> (Point, Side) {
@@ -370,12 +373,11 @@ pub fn encode_key(text: &str, ctrl: bool, shift: bool, alt: bool, st: &TermState
     if ctrl && ch.is_ascii_alphabetic() {
         return Some(vec![(ch.to_ascii_lowercase() as u8) & 0x1f]);
     }
-    let mut out = Vec::new();
+    // cmd/PowerShell have no Meta handling: ESC+char would just print "^[w".
     if alt {
-        out.push(0x1b);
+        return None;
     }
-    out.extend_from_slice(text.as_bytes());
-    Some(out)
+    Some(text.as_bytes().to_vec())
 }
 
 /// `^(PS\s+)?[A-Za-z]:\[^>]*>` — a cmd.exe / PowerShell prompt anchored at line start.
@@ -414,5 +416,61 @@ mod tests {
         assert_eq!(batch_prompt_answer("Terminate batch job (Y/N)?"), Some('Y'));
         assert_eq!(batch_prompt_answer("¿Desea terminar el trabajo por lotes (S/N)?"), Some('S'));
         assert_eq!(batch_prompt_answer(r"C:\x>echo (1)"), None);
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    fn ink(buf: &SharedPixelBuffer<Rgba8Pixel>, x0: usize, y0: usize, x1: usize, y1: usize) -> usize {
+        let w = buf.width() as usize;
+        buf.as_slice()[..]
+            .chunks(w)
+            .skip(y0)
+            .take(y1 - y0)
+            .map(|row| row[x0..x1.min(w)].iter().filter(|p| (p.r, p.g, p.b) != (BG[0], BG[1], BG[2])).count())
+            .sum()
+    }
+
+    #[test]
+    fn text_lands_top_left_at_any_scale_and_zoom() {
+        for scale in [1.0f32, 1.25, 2.0] {
+            let mut t = TermState::new(PtyRegistry::default());
+            t.resize(800.0 * scale, 400.0 * scale, scale);
+            t.feed(b"hello world\r\nsecond line");
+            for zoom in [0.0f32, -3.0, 5.0] {
+                t.zoom(zoom);
+                let buf = t.render(scale);
+                let (cw, ch) = (t.cell_w as usize, t.cell_h as usize);
+                // Both lines have ink inside the first columns of rows 0 and 1.
+                assert!(ink(&buf, 0, 0, cw * 11, ch) > 20, "row0 empty at scale {scale} zoom {zoom}");
+                assert!(ink(&buf, 0, ch, cw * 11, ch * 2) > 20, "row1 empty at scale {scale} zoom {zoom}");
+                // And nothing is drawn outside the grid the PTY was told about.
+                assert_eq!(buf.width() as usize, t.cols() * cw);
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_changes_grid_but_keeps_content() {
+        let mut t = TermState::new(PtyRegistry::default());
+        t.resize(900.0, 500.0, 1.0);
+        t.feed(b"keep me");
+        let (c0, r0) = (t.cols(), t.rows());
+        let size = t.zoom(-4.0);
+        assert!(size.is_some());
+        assert!(t.cols() > c0 && t.rows() > r0);
+        let buf = t.render(1.0);
+        assert!(ink(&buf, 0, 0, t.cell_w as usize * 7, t.cell_h as usize) > 10);
+    }
+
+    #[test]
+    fn modifier_keys_send_nothing() {
+        let t = TermState::new(PtyRegistry::default());
+        for c in '\u{10}'..='\u{18}' {
+            assert_eq!(encode_key(&c.to_string(), false, false, false, &t), None, "{:?}", c);
+        }
+        assert_eq!(encode_key("a", false, false, false, &t), Some(b"a".to_vec()));
     }
 }

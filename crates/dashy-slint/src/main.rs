@@ -538,12 +538,12 @@ fn main() {
                 let Some(pty) = m.pty_id_of(&id) else {
                     // No shell yet: still fit the grid so the first spawn has the right size.
                     if let Some(p) = m.find_pane(&id) {
-                        p.shared.term.lock().unwrap().resize(w * scale, h * scale);
+                        p.shared.term.lock().unwrap().resize(w * scale, h * scale, scale);
                     }
                     m.redraw_pane(&id);
                     return;
                 };
-                let size = m.find_pane(&id).and_then(|p| p.shared.term.lock().unwrap().resize(w * scale, h * scale));
+                let size = m.find_pane(&id).and_then(|p| p.shared.term.lock().unwrap().resize(w * scale, h * scale, scale));
                 if let Some((c, r)) = size {
                     let _ = m.registry.resize(&pty, c as u16, r as u16);
                 }
@@ -588,6 +588,9 @@ fn main() {
 
 impl Model {
     fn on_key(&mut self, text: &str, ctrl: bool, shift: bool, alt: bool) {
+        if std::env::var_os("DASHY_KEYS").is_some() {
+            eprintln!("key {:?} ctrl={ctrl} shift={shift} alt={alt}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
+        }
         let Some(id) = self.active_pane_id() else { return };
         let is = |k: &str| text.eq_ignore_ascii_case(k);
 
@@ -625,8 +628,8 @@ impl Model {
                 p.shared.term.lock().unwrap().begin_stop_window();
             }
         }
-        if ctrl && matches!(text, "+" | "=" | "-" | "0") {
-            let delta = match text { "-" => -1.0, "0" => 0.0, _ => 1.0 };
+        if ctrl && matches!(text, "+" | "=" | "-" | "_" | "0" | "\u{1f}") {
+            let delta = match text { "-" | "_" | "\u{1f}" => -1.0, "0" => 0.0, _ => 1.0 };
             let size = self.find_pane(&id).and_then(|p| p.shared.term.lock().unwrap().zoom(delta));
             if let (Some((c, r)), Some(pty)) = (size, self.pty_id_of(&id)) {
                 let _ = self.registry.resize(&pty, c as u16, r as u16);
