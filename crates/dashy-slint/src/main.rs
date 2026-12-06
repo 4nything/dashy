@@ -31,7 +31,11 @@ fn main() {
                 pending.store(false, std::sync::atomic::Ordering::Release);
                 if let Some(app) = weak.upgrade() {
                     let scale = app.window().scale_factor();
+                    let t0 = std::time::Instant::now();
                     let img = state.lock().unwrap().render(scale);
+                    if std::env::var_os("DASHY_PERF").is_some() {
+                        eprintln!("render {:?} ({}x{})", t0.elapsed(), img.width(), img.height());
+                    }
                     app.set_frame(slint::Image::from_rgba8(img));
                 }
             });

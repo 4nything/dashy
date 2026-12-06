@@ -9,3 +9,10 @@ resolver = "2"
 codegen-units = 1
 lto = true
 strip = true
+
+# The spike rasterizes the whole grid on the CPU: unoptimized, that is a
+# stutter. Optimize every dependency (and our own render path) even in dev.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
