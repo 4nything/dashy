@@ -36,6 +36,7 @@ export struct PaneView { title: string, status: int, active: bool, frame: image 
 
 component Btn inherits Rectangle {
     in property <string> label;
+    in property <image> icon;
     in property <color> fg: Theme.text-dim;
     in property <color> fill: Theme.surface;
     in property <bool> enabled: true;
@@ -48,6 +49,14 @@ component Btn inherits Rectangle {
         padding-left: 12px;
         padding-right: 12px;
         alignment: center;
+        spacing: 7px;
+        Image {
+            source: root.icon;
+            colorize: root.fg;
+            width: 13px;
+            height: 13px;
+            y: (parent.height - self.height) / 2;
+        }
         Text { text: root.label; color: root.fg; font-size: 12px; vertical-alignment: center; }
     }
     ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
@@ -106,6 +115,7 @@ export component App inherits Window {
     in property <string> svc-app;
     in property <int> svc-status;
     in property <bool> has-service;
+    in property <float> scale: 1;
 
     callback row-clicked(int);
     callback start();
@@ -184,10 +194,10 @@ export component App inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: end;
-                        Btn { label: "▶  Start"; fill: Theme.accent; fg: #ffffff; clicked => { root.start(); } }
-                        Btn { label: "↻  Restart"; clicked => { root.restart(); } }
-                        Btn { label: "■  Stop"; fill: Theme.danger-bg; fg: Theme.danger; clicked => { root.stop(); } }
-                        Btn { label: "▯▯  Split"; clicked => { root.split(); } }
+                        Btn { label: "Start"; icon: @image-url("../assets/icons/play.svg"); fill: Theme.accent; fg: #ffffff; clicked => { root.start(); } }
+                        Btn { label: "Restart"; icon: @image-url("../assets/icons/restart.svg"); clicked => { root.restart(); } }
+                        Btn { label: "Stop"; icon: @image-url("../assets/icons/stop.svg"); fill: Theme.danger-bg; fg: Theme.danger; clicked => { root.stop(); } }
+                        Btn { label: "Split"; icon: @image-url("../assets/icons/split.svg"); clicked => { root.split(); } }
                     }
                 } }
                 Rectangle {
@@ -231,16 +241,20 @@ export component App inherits Window {
                             Rectangle {
                                 vertical-stretch: 1;
                                 clip: true;
+                                // Measured here, not on the Image: the image's own size
+                                // follows the rendered grid, which follows this.
+                                changed width => { root.pane-resized(i, self.width, self.height); }
+                                changed height => { root.pane-resized(i, self.width, self.height); }
                                 Image {
                                     x: 0px;
                                     y: 0px;
-                                    width: parent.width;
-                                    height: parent.height;
+                                    // 1 image pixel = 1 physical pixel; without this a
+                                    // HiDPI display scales the grid and crops its left edge.
+                                    width: self.source.width * 1px / root.scale;
+                                    height: self.source.height * 1px / root.scale;
                                     source: p.frame;
-                                    image-fit: preserve;
+                                    image-fit: fill;
                                     image-rendering: pixelated;
-                                    changed width => { root.pane-resized(i, self.width, self.height); }
-                                    changed height => { root.pane-resized(i, self.width, self.height); }
                                 }
                                 TouchArea {
                                     mouse-cursor: text;

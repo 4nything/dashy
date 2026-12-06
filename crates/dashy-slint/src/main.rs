@@ -371,6 +371,7 @@ impl Model {
                 ui.set_svc_path(svc.cfg.cwd.clone().into());
                 ui.set_svc_status(Self::service_status(svc) as i32);
                 let scale = ui.window().scale_factor();
+                ui.set_scale(scale);
                 let views: Vec<PaneView> = svc
                     .panes
                     .iter()
@@ -598,7 +599,7 @@ impl Model {
             }
         };
 
-        if ctrl && (is("v") || text == "\u{16}") {
+        if ctrl && is("v") {
             let clip = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
             if !clip.is_empty() {
                 ensure(self);

@@ -362,7 +362,9 @@ pub fn encode_key(text: &str, ctrl: bool, shift: bool, alt: bool, st: &TermState
     if let Some(s) = special {
         return Some(s);
     }
-    if ('\u{F700}'..='\u{F8FF}').contains(&ch) {
+    // Slint reports bare modifier presses (Shift/Control/Alt/Meta, CapsLock) as
+    // control characters U+0010..U+0018; sending them to the PTY echoes ^P ^Q ...
+    if ('\u{F700}'..='\u{F8FF}').contains(&ch) || ('\u{10}'..='\u{18}').contains(&ch) {
         return None;
     }
     if ctrl && ch.is_ascii_alphabetic() {
