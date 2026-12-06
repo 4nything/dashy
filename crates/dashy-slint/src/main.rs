@@ -515,15 +515,18 @@ fn main() {
     app.on_split(|| {
         with(|m| m.add_pane());
     });
+    // Deferred: sync_ui rebuilds the pane items, and doing that while the
+    // TouchArea inside one of them is still handling its pointer event panics
+    // ("Recursion detected").
     app.on_pane_activated(|i| {
-        with(|m| {
+        slint::Timer::single_shot(Duration::ZERO, move || { with(|m| {
             if let Some(svc) = m.selected_service() {
                 if (i as usize) < svc.panes.len() && svc.active != i as usize {
                     svc.active = i as usize;
                     m.sync_ui();
                 }
             }
-        });
+        }); });
     });
 
     let weak = app.as_weak();
