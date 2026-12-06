@@ -24,6 +24,9 @@
 6. Tray, close-to-tray, single-instance, autostart, notificaciones, kill_all al salir, icono/instalador (cargo-packager o WiX).
 7. Paridad + borrar `src/`, `src-tauri/`, Vite, npm.
 
+## Rediseño (con Pencil / .pen)
+Sí, usaría pen: diseñar las pantallas en un `.pen` (sidebar, vista de grupo con splits, diálogos, tema de terminal, tokens de color/tipografía/espaciado) y traducirlo a `.slint`. Slint no importa .pen, así que los tokens van a un `global Theme` y el diseño se porta a mano. Orden: rediseño en pen antes de la Fase 3 (UI estática), así se construye una sola vez. La Fase 1 (spike de terminal) no depende del diseño y arranca ya.
+
 ## Decisiones que necesito de vos
 - ¿Licencia Slint OK? (GPLv3 / royalty-free con atribución / comercial; el repo es MIT.)
 - ¿Renderer: `femtovg` (GPU) o `skia`? Para el spike usaría el por defecto (femtovg) y pruebo.
