@@ -1,16 +1,122 @@
-export component App inherits Window {
-    title: "Dashy (Slint spike)";
-    background: #0d0d0d;
-    min-width: 400px;
-    min-height: 240px;
-    preferred-width: 1000px;
-    preferred-height: 620px;
+import "../assets/JetBrainsMono-Regular.ttf";
 
-    in property <image> frame;
+export global Theme {
+    out property <color> bg: #121212;
+    out property <color> surface: #1a1a1a;
+    out property <color> surface-hover: #242424;
+    out property <color> surface-active: #2d2a3f;
+    out property <color> term-bg: #0d0d0d;
+    out property <color> hairline: #2e2e2e;
+    out property <color> text: #f0f0f0;
+    out property <color> text-dim: #b0b0b0;
+    out property <color> text-faint: #808080;
+    out property <color> accent: #8b5cf6;
+    out property <color> accent-soft: #a78bfa;
+    out property <color> success: #3ddc97;
+    out property <color> warning: #ffc857;
+    out property <color> danger: #ff6b6b;
+    out property <color> danger-bg: #3a1d26;
+    pure public function status-color(s: int) -> color {
+        if (s == 2) { return success; }
+        if (s == 1 || s == 3) { return warning; }
+        if (s == 4) { return danger; }
+        return text-faint;
+    }
+    pure public function status-text(s: int) -> string {
+        if (s == 2) { return "running"; }
+        if (s == 1) { return "starting"; }
+        if (s == 3) { return "stopping"; }
+        if (s == 4) { return "crashed"; }
+        return "stopped";
+    }
+}
+
+export struct SidebarRow { kind: int, text: string, status: int, selected: bool, collapsed: bool, badge: string }
+export struct PaneView { title: string, status: int, active: bool, frame: image }
+
+component Btn inherits Rectangle {
+    in property <string> label;
+    in property <color> fg: Theme.text-dim;
+    in property <color> fill: Theme.surface;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 30px;
+    border-radius: 6px;
+    background: ta.has-hover && enabled ? fill.brighter(0.15) : fill;
+    opacity: enabled ? 1.0 : 0.45;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text { text: root.label; color: root.fg; font-size: 12px; vertical-alignment: center; }
+    }
+    ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+component SideRow inherits Rectangle {
+    in property <SidebarRow> data;
+    callback clicked;
+    height: data.kind == 0 ? 28px : 30px;
+    border-radius: 6px;
+    background: data.selected ? Theme.surface-active : (ta.has-hover ? Theme.surface : transparent);
+    HorizontalLayout {
+        padding-left: data.kind == 0 ? 6px : 22px;
+        padding-right: 8px;
+        spacing: 9px;
+        if data.kind == 0: Text {
+            text: data.collapsed ? "›" : "⌄";
+            color: Theme.text-faint;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        if data.kind == 1: Rectangle {
+            width: 7px;
+            height: 7px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: Theme.status-color(data.status);
+        }
+        Text {
+            text: data.text;
+            color: data.kind == 0 ? Theme.text : (data.selected ? Theme.text : Theme.text-dim);
+            font-size: data.kind == 0 ? 12.5px : 13px;
+            font-weight: data.kind == 0 ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Text { text: data.badge; color: Theme.text-faint; font-size: 10.5px; vertical-alignment: center; }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component App inherits Window {
+    title: "Dashy";
+    background: Theme.bg;
+    default-font-family: "JetBrains Mono";
+    min-width: 760px;
+    min-height: 420px;
+    preferred-width: 1200px;
+    preferred-height: 760px;
+
+    in property <[SidebarRow]> rows;
+    in property <[PaneView]> panes;
+    in property <string> svc-name;
+    in property <string> svc-path;
+    in property <string> svc-app;
+    in property <int> svc-status;
+    in property <bool> has-service;
+
+    callback row-clicked(int);
+    callback start();
+    callback stop();
+    callback restart();
+    callback split();
+    callback pane-activated(int);
     callback key(string, bool, bool, bool);
-    callback resized(length, length);
-    callback scrolled(float);
-    callback pointer(int, length, length);
+    callback pane-resized(int, length, length);
+    callback pane-scrolled(int, float);
+    callback pane-pointer(int, int, length, length);
 
     fs := FocusScope {
         init => { self.focus(); }
@@ -18,23 +124,147 @@ export component App inherits Window {
             root.key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
             accept
         }
-        Image {
-            width: 100%;
-            height: 100%;
-            source: root.frame;
-            changed width => { root.resized(self.width, self.height); }
-            changed height => { root.resized(self.width, self.height); }
-        }
-        TouchArea {
-            mouse-cursor: text;
-            pointer-event(e) => {
-                if (e.kind == PointerEventKind.down) { fs.focus(); root.pointer(0, self.mouse-x, self.mouse-y); }
-                else if (e.kind == PointerEventKind.up) { root.pointer(2, self.mouse-x, self.mouse-y); }
-                else if (e.kind == PointerEventKind.move) { root.pointer(1, self.mouse-x, self.mouse-y); }
+        HorizontalLayout {
+            // ── Sidebar ────────────────────────────────────────────────
+            Rectangle {
+                width: 268px;
+                background: Theme.bg;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    Text {
+                        text: "WORKSPACE";
+                        color: Theme.text-faint;
+                        font-size: 10px;
+                        font-weight: 600;
+                        letter-spacing: 1.2px;
+                        height: 24px;
+                        vertical-alignment: center;
+                    }
+                    Flickable {
+                        viewport-height: rows-col.preferred-height;
+                        rows-col := VerticalLayout {
+                            spacing: 2px;
+                            for r[i] in root.rows: SideRow {
+                                data: r;
+                                clicked => { root.row-clicked(i); }
+                            }
+                        }
+                    }
+                }
             }
-            scroll-event(e) => {
-                root.scrolled(e.delta-y / 1px);
-                accept
+            // ── Main ───────────────────────────────────────────────────
+            VerticalLayout {
+                padding-right: 10px;
+                padding-bottom: 10px;
+                spacing: 10px;
+                if root.has-service: HorizontalLayout {
+                    height: 44px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        horizontal-stretch: 1;
+                        Rectangle {
+                            width: 9px;
+                            height: 9px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 5px;
+                            background: Theme.status-color(root.svc-status);
+                        }
+                        Text { text: root.svc-name; color: Theme.text; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                        Text { text: Theme.status-text(root.svc-status); color: Theme.status-color(root.svc-status); font-size: 11px; vertical-alignment: center; }
+                        Text {
+                            text: root.svc-app + "  ·  " + root.svc-path;
+                            color: Theme.text-faint;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Btn { label: "▶  Start"; fill: Theme.accent; fg: #ffffff; clicked => { root.start(); } }
+                        Btn { label: "↻  Restart"; clicked => { root.restart(); } }
+                        Btn { label: "■  Stop"; fill: Theme.danger-bg; fg: Theme.danger; clicked => { root.stop(); } }
+                        Btn { label: "▯▯  Split"; clicked => { root.split(); } }
+                    }
+                }
+                if !root.has-service: Text {
+                    text: "Select a service";
+                    color: Theme.text-faint;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    vertical-stretch: 1;
+                }
+                if root.has-service: HorizontalLayout {
+                    spacing: 8px;
+                    vertical-stretch: 1;
+                    for p[i] in root.panes: Rectangle {
+                        background: Theme.term-bg;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: p.active ? Theme.accent : Theme.hairline;
+                        clip: true;
+                        VerticalLayout {
+                            HorizontalLayout {
+                                height: 28px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 7px;
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 3px;
+                                    background: Theme.status-color(p.status);
+                                }
+                                Text {
+                                    text: p.title;
+                                    color: p.active ? Theme.text : Theme.text-faint;
+                                    font-size: 11px;
+                                    font-weight: p.active ? 600 : 400;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                vertical-stretch: 1;
+                                clip: true;
+                                Image {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: p.frame;
+                                    image-fit: preserve;
+                                    image-rendering: pixelated;
+                                    changed width => { root.pane-resized(i, self.width, self.height); }
+                                    changed height => { root.pane-resized(i, self.width, self.height); }
+                                    init => { root.pane-resized(i, self.width, self.height); }
+                                }
+                                TouchArea {
+                                    mouse-cursor: text;
+                                    pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down) {
+                                            fs.focus();
+                                            root.pane-activated(i);
+                                            root.pane-pointer(i, 0, self.mouse-x, self.mouse-y);
+                                        } else if (e.kind == PointerEventKind.up) {
+                                            root.pane-pointer(i, 2, self.mouse-x, self.mouse-y);
+                                        } else if (e.kind == PointerEventKind.move) {
+                                            root.pane-pointer(i, 1, self.mouse-x, self.mouse-y);
+                                        }
+                                    }
+                                    scroll-event(e) => {
+                                        root.pane-scrolled(i, e.delta-y / 1px);
+                                        accept
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

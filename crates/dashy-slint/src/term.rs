@@ -1,4 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use std::sync::Mutex;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -26,13 +30,13 @@ const ANSI: [[u8; 3]; 16] = [
 #[derive(Clone)]
 struct Listener {
     registry: PtyRegistry,
-    id: String,
+    id: Arc<Mutex<String>>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         if let Event::PtyWrite(s) = event {
-            let _ = self.registry.write(&self.id, s.as_bytes());
+            let _ = self.registry.write(&self.id.lock().unwrap(), s.as_bytes());
         }
     }
 }
@@ -59,10 +63,15 @@ pub struct TermState {
     scale: f32,
     font_px: f32,
     area: (f32, f32),
+    registry: PtyRegistry,
+    pty_id: Arc<Mutex<String>>,
+    pub last_output: Instant,
+    stop_deadline: Option<Instant>,
 }
 
 impl TermState {
-    pub fn new(registry: PtyRegistry, id: String) -> Self {
+    pub fn new(registry: PtyRegistry) -> Self {
+        let pty_id = Arc::new(Mutex::new(String::new()));
         // JetBrains Mono (SIL OFL, see assets/OFL.txt) is embedded; DASHY_FONT overrides it.
         let bytes = match std::env::var("DASHY_FONT") {
             Ok(path) => std::fs::read(&path).unwrap_or_else(|e| panic!("font {path}: {e}")),
@@ -73,7 +82,7 @@ impl TermState {
             term: Term::new(
                 Config { scrolling_history: 5000, ..Config::default() },
                 &Size { cols: 120, rows: 32 },
-                Listener { registry, id },
+                Listener { registry: registry.clone(), id: pty_id.clone() },
             ),
             parser: Processor::new(),
             font,
@@ -85,6 +94,10 @@ impl TermState {
             scale: 1.0,
             font_px: FONT_PX,
             area: (0.0, 0.0),
+            registry,
+            pty_id,
+            last_output: Instant::now(),
+            stop_deadline: None,
         };
         s.measure(1.0);
         s
@@ -107,6 +120,51 @@ impl TermState {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
+        self.last_output = Instant::now();
+        // npm/ng/yarn are .cmd shims: Ctrl+C makes cmd ask "Terminate batch
+        // job (Y/N)?". During a Stop, answer it (with whatever the localized
+        // affirmative letter is) so the user doesn't press Ctrl+C twice.
+        if self.stop_deadline.is_some_and(|d| d > Instant::now()) {
+            if let Some(yes) = batch_prompt_answer(&self.cursor_line()) {
+                self.stop_deadline = None;
+                let id = self.pty_id.lock().unwrap().clone();
+                let _ = self.registry.write(&id, format!("{yes}\r").as_bytes());
+            }
+        }
+    }
+
+    pub fn set_pty_id(&self, id: &str) {
+        *self.pty_id.lock().unwrap() = id.to_string();
+    }
+
+    /// Arm the batch-job auto-answer for 10 s (Stop button or a typed Ctrl+C).
+    pub fn begin_stop_window(&mut self) {
+        self.stop_deadline = Some(Instant::now() + Duration::from_secs(10));
+    }
+
+    /// The whole logical line under the cursor, re-joined across soft wraps.
+    pub fn cursor_line(&self) -> String {
+        let grid = self.term.grid();
+        let cur = grid.cursor.point;
+        let cols = self.cols();
+        let mut start = cur.line.0;
+        while start > grid.topmost_line().0
+            && grid[Line(start - 1)][Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+        {
+            start -= 1;
+        }
+        let mut text = String::new();
+        for l in start..=cur.line.0 {
+            let row: String = (0..cols).map(|c| grid[Line(l)][Column(c)].c).collect();
+            text.push_str(if l == cur.line.0 { row.trim_end() } else { &row });
+        }
+        text
+    }
+
+    /// Cursor parked after a cmd/PowerShell prompt = idle; anything else = a
+    /// foreground process owns the terminal.
+    pub fn at_prompt(&self) -> bool {
+        is_prompt(&self.cursor_line())
     }
 
     /// Resize to a physical-pixel area; returns the new (cols, rows) if changed.
@@ -316,4 +374,43 @@ pub fn encode_key(text: &str, ctrl: bool, shift: bool, alt: bool, st: &TermState
     }
     out.extend_from_slice(text.as_bytes());
     Some(out)
+}
+
+/// `^(PS\s+)?[A-Za-z]:\[^>]*>` — a cmd.exe / PowerShell prompt anchored at line start.
+/// Prefix match on purpose: `C:\proj>npm run d` is still "at a prompt, mid-typing".
+pub fn is_prompt(line: &str) -> bool {
+    let l = line.strip_prefix("PS ").map(str::trim_start).unwrap_or(line);
+    let b = l.as_bytes();
+    b.len() >= 4 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && l[3..].contains('>')
+}
+
+/// The affirmative letter of a "(Y/N)?"-shaped question, whatever the locale.
+fn batch_prompt_answer(line: &str) -> Option<char> {
+    let open = line.rfind('(')?;
+    let rest: Vec<char> = line[open + 1..].chars().collect();
+    match rest.as_slice() {
+        [a, '/', b, ')', '?', ..] if a.is_alphabetic() && b.is_alphabetic() => Some(*a),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts() {
+        assert!(is_prompt(r"C:\proj>"));
+        assert!(is_prompt(r"C:\proj>npm run d"));
+        assert!(is_prompt(r"PS C:\proj> ls"));
+        assert!(!is_prompt("listening on :3000"));
+        assert!(!is_prompt(r"C:\proj"));
+    }
+
+    #[test]
+    fn batch_prompt() {
+        assert_eq!(batch_prompt_answer("Terminate batch job (Y/N)?"), Some('Y'));
+        assert_eq!(batch_prompt_answer("¿Desea terminar el trabajo por lotes (S/N)?"), Some('S'));
+        assert_eq!(batch_prompt_answer(r"C:\x>echo (1)"), None);
+    }
 }
