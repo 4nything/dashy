@@ -1,0 +1,11 @@
+# Workspace for the Slint migration. src-tauri stays a standalone crate (its
+# own Cargo.lock) so the Tauri app keeps building untouched until parity.
+[workspace]
+members = ["crates/*"]
+exclude = ["src-tauri"]
+resolver = "2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
