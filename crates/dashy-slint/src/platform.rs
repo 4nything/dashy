@@ -37,6 +37,16 @@ mod imp {
         w.with_winit_window(|win| win.drag_resize_window(dir).ok());
     }
 
+    /// Hide to the tray without destroying the window: Slint's own hide()/show() recreates the
+    /// surface, and the software renderer then repaints only dirty regions onto a blank buffer.
+    pub fn hide(w: &slint::Window) {
+        if let Some(h) = hwnd(w) {
+            unsafe {
+                ShowWindow(h, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            }
+        }
+    }
+
     pub fn focus(w: &slint::Window) {
         if let Some(h) = hwnd(w) {
             unsafe {
@@ -70,6 +80,8 @@ pub use imp::*;
 
 #[cfg(not(windows))]
 pub fn begin_nc(_: &slint::Window, _: usize) {}
+#[cfg(not(windows))]
+pub fn hide(_: &slint::Window) {}
 #[cfg(not(windows))]
 pub fn focus(_: &slint::Window) {}
 #[cfg(not(windows))]

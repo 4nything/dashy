@@ -1796,7 +1796,6 @@ fn tray_image() -> Option<tray_icon::Icon> {
 }
 
 fn show_window(ui: &App) {
-    let _ = ui.show();
     ui.window().set_minimized(false);
     platform::focus(ui.window());
 }
@@ -2134,11 +2133,19 @@ fn main() {
         let weak = weak.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                let _ = ui.hide();
+                platform::hide(ui.window());
             }
         }
     });
-    app.window().on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+    app.window().on_close_requested({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                platform::hide(ui.window());
+            }
+            slint::CloseRequestResponse::KeepWindowShown
+        }
+    });
 
     // Tray: Show / Hide / Quit; left click shows the window.
     use tray_icon::menu::{Menu, MenuEvent, MenuItem as TrayItem, PredefinedMenuItem};
@@ -2161,7 +2168,7 @@ fn main() {
                 if ev.id == id_show {
                     show_window(&ui);
                 } else if ev.id == id_hide {
-                    let _ = ui.hide();
+                    platform::hide(ui.window());
                 } else if ev.id == id_quit {
                     let _ = slint::quit_event_loop();
                 }
