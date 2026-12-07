@@ -1793,6 +1793,12 @@ fn main() {
     if std::env::var_os("DASHY_CONFIG").is_none() && !platform::single_instance() {
         return;
     }
+    // The software renderer draws UI text crisper than the default femtovg one
+    // at HiDPI. DASHY_RENDERER=femtovg switches back for comparison.
+    let renderer = std::env::var("DASHY_RENDERER").unwrap_or_else(|_| "software".into());
+    if let Err(e) = slint::BackendSelector::new().backend_name("winit".into()).renderer_name(renderer).select() {
+        eprintln!("renderer selection failed, using the default: {e}");
+    }
     let app = App::new().unwrap();
     let registry = PtyRegistry::default();
     let rows = Rc::new(VecModel::<SidebarRow>::default());
