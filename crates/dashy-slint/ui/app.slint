@@ -815,7 +815,7 @@ export component App inherits Window {
                         }
                         fta := TouchArea { clicked => { root.appearance-font(i); } }
                     }
-                    Field { text <=> root.font-custom; placeholder: "Any installed font…"; edited(t) => { root.appearance-custom(t); } }
+                    Field { text <=> root.font-custom; placeholder: "Any installed font… (Enter to apply)"; accepted => { root.appearance-custom(root.font-custom); } }
                     Text { text: "Monospaced only. Ctrl + / Ctrl − resize the active terminal."; color: Theme.text-faint; font-size: 10.5px; wrap: word-wrap; }
                 }
             }

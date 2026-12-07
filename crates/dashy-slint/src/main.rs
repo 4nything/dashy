@@ -1621,7 +1621,11 @@ impl Model {
         }
         self.push_appearance_props();
         self.save_prefs();
-        self.sync_ui();
+        // Only the terminal frames change: rebuilding the sidebar and tiles here
+        // would recreate items while the Settings popover is being used.
+        for id in self.view.clone() {
+            self.redraw_pane(&id);
+        }
     }
 
     fn appearance_step(&mut self, d: i32) {
