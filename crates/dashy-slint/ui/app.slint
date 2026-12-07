@@ -191,6 +191,9 @@ component SideRow inherits Rectangle {
     callback c();
     callback d();
     callback menu(length, length);
+    callback dragged(length);
+    property <length> press-y;
+    property <bool> drag-active: ta.pressed && abs(ta.absolute-position.y + ta.mouse-y - press-y) > 12px;
     property <int> k: data.kind;
     property <bool> hov: ta.has-hover || ba.has-hover || bb.has-hover || bc.has-hover || bd.has-hover;
     property <bool> show-a: (k == 1 || k == 2 || k == 5) || ((k == 0 || k == 4) && hov);
@@ -203,12 +206,19 @@ component SideRow inherits Rectangle {
     property <bool> has-d: k == 0 || k == 1 || k == 2 || k == 4 || k == 5;
     height: (k == 0 || k == 3) ? 28px : (k == 6 ? 24px : 30px);
     border-radius: 6px;
-    background: data.selected ? Theme.surface-active : ((hov && k != 3 && k != 6) ? Theme.surface : transparent);
+    background: (data.selected || drag-active) ? Theme.surface-active : ((hov && k != 3 && k != 6) ? Theme.surface : transparent);
     ta := TouchArea {
-        clicked => { root.clicked(); }
         pointer-event(e) => {
             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
                 root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                root.press-y = self.absolute-position.y + self.mouse-y;
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                if (abs(self.absolute-position.y + self.mouse-y - root.press-y) > 12px) {
+                    root.dragged(self.absolute-position.y + self.mouse-y - root.press-y);
+                } else {
+                    root.clicked();
+                }
             }
         }
     }
@@ -334,6 +344,7 @@ export component App inherits Window {
     callback row-c(int);
     callback row-d(int);
     callback row-menu(int, length, length);
+    callback row-dragged(int, length);
     callback start();
     callback start-menu(length, length);
     callback restart();
@@ -514,6 +525,7 @@ export component App inherits Window {
                                 c => { root.row-c(i); }
                                 d => { root.row-d(i); }
                                 menu(x, y) => { root.row-menu(i, x, y); }
+                                dragged(dy) => { root.row-dragged(i, dy); }
                             }
                         }
                     }

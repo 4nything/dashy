@@ -236,6 +236,12 @@ fn move_item<T>(v: &mut [T], i: usize, dir: i32) {
     }
 }
 
+fn move_by<T>(v: &mut Vec<T>, i: usize, steps: i32) {
+    let j = (i as i32 + steps).clamp(0, v.len() as i32 - 1) as usize;
+    let x = v.remove(i);
+    v.insert(j, x);
+}
+
 fn is_running(s: Status) -> bool {
     s == Status::Running
 }
@@ -964,6 +970,43 @@ impl Model {
 
     fn row(&self, i: usize) -> Option<RowRef> {
         self.row_map.get(i).cloned()
+    }
+
+    /// Drag a row up/down: one step per ~32px, within its own list.
+    fn row_dragged(&mut self, i: usize, dy: f32) {
+        let steps = (dy / 32.0).round() as i32;
+        if steps == 0 {
+            return;
+        }
+        match self.row(i) {
+            Some(RowRef::App(id)) => {
+                if let Some(k) = self.apps.iter().position(|a| a.id == id) {
+                    move_by(&mut self.apps, k, steps);
+                }
+            }
+            Some(RowRef::Group(id)) => {
+                if let Some(k) = self.groups.iter().position(|a| a.id == id) {
+                    move_by(&mut self.groups, k, steps);
+                }
+            }
+            Some(RowRef::Service(id)) => {
+                for a in &mut self.apps {
+                    if let Some(k) = a.services.iter().position(|s| s.cfg.id == id) {
+                        move_by(&mut a.services, k, steps);
+                    }
+                }
+            }
+            Some(RowRef::Member(g, s)) => {
+                if let Some(g) = self.groups.iter_mut().find(|x| x.id == g) {
+                    if let Some(k) = g.service_ids.iter().position(|x| *x == s) {
+                        move_by(&mut g.service_ids, k, steps);
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.save();
+        self.sync_ui();
     }
 
     fn row_clicked(&mut self, i: usize) {
@@ -1818,6 +1861,7 @@ fn main() {
     app.on_row_c(|i| defer(move |m| m.row_c(i as usize)));
     app.on_row_d(|i| defer(move |m| m.row_d(i as usize)));
     app.on_row_menu(|i, x, y| defer(move |m| m.row_menu(i as usize, x, y)));
+    app.on_row_dragged(|i, dy| defer(move |m| m.row_dragged(i as usize, dy)));
 
     // Header (single service)
     app.on_start(|| {
@@ -2129,6 +2173,15 @@ mod tests {
             saved_commands: vec![],
         };
         assert_eq!(split_command(&command_line(&svc)), vec!["node", "my app.js", "--x"]);
+    }
+
+    #[test]
+    fn move_by_clamps_and_reorders() {
+        let mut v = vec![1, 2, 3, 4];
+        move_by(&mut v, 0, 2);
+        assert_eq!(v, [2, 3, 1, 4]);
+        move_by(&mut v, 2, -9);
+        assert_eq!(v, [1, 2, 3, 4]);
     }
 
     #[test]
