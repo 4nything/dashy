@@ -14,7 +14,26 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use dashy_core::pty::PtyRegistry;
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
-const FONT_PX: f32 = 15.0;
+pub const FONT_PX: f32 = 15.0;
+static APPEARANCE: Mutex<Option<(Arc<fontdue::Font>, f32)>> = Mutex::new(None);
+
+/// Font used by every terminal: a preset name from `crate::fonts`, a family
+/// installed in Windows\Fonts, or a path to a .ttf. Falls back to the embedded
+/// Cascadia Mono. `px` is the default size (before per-terminal Ctrl +/-).
+pub fn set_appearance(name: &str, px: f32) {
+    let bytes = crate::fonts::load(name);
+    let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+        .or_else(|_| fontdue::Font::from_bytes(crate::fonts::EMBEDDED.to_vec(), fontdue::FontSettings::default()))
+        .unwrap();
+    *APPEARANCE.lock().unwrap() = Some((Arc::new(font), px.clamp(9.0, 28.0)));
+}
+
+fn appearance() -> (Arc<fontdue::Font>, f32) {
+    if APPEARANCE.lock().unwrap().is_none() {
+        set_appearance("", FONT_PX);
+    }
+    APPEARANCE.lock().unwrap().clone().unwrap()
+}
 const BG: [u8; 3] = [0x0d, 0x0d, 0x0d];
 const FG: [u8; 3] = [0xf0, 0xf0, 0xf0];
 const CURSOR: [u8; 3] = [0xa7, 0x8b, 0xfa];
@@ -54,7 +73,8 @@ impl Dimensions for Size {
 pub struct TermState {
     term: Term<Listener>,
     parser: Processor,
-    font: fontdue::Font,
+    font: Arc<fontdue::Font>,
+    default_px: f32,
     glyphs: HashMap<char, (fontdue::Metrics, Vec<u8>)>,
     cell_w: f32,
     cell_h: f32,
@@ -72,12 +92,7 @@ pub struct TermState {
 impl TermState {
     pub fn new(registry: PtyRegistry) -> Self {
         let pty_id = Arc::new(Mutex::new(String::new()));
-        // Cascadia Mono (SIL OFL, see assets/OFL.txt) is embedded; DASHY_FONT overrides it.
-        let bytes = match std::env::var("DASHY_FONT") {
-            Ok(path) => std::fs::read(&path).unwrap_or_else(|e| panic!("font {path}: {e}")),
-            Err(_) => include_bytes!("../assets/CascadiaMono-Regular.ttf").to_vec(),
-        };
-        let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).unwrap();
+        let (font, default_px) = appearance();
         let mut s = Self {
             term: Term::new(
                 Config { scrolling_history: 5000, ..Config::default() },
@@ -86,13 +101,14 @@ impl TermState {
             ),
             parser: Processor::new(),
             font,
+            default_px,
             glyphs: HashMap::new(),
             cell_w: 0.0,
             cell_h: 0.0,
             ascent: 0.0,
-            px: FONT_PX,
+            px: default_px,
             scale: 1.0,
-            font_px: FONT_PX,
+            font_px: default_px,
             area: (0.0, 0.0),
             registry,
             pty_id,
@@ -111,6 +127,17 @@ impl TermState {
         self.cell_w = self.font.metrics('M', self.px).advance_width.round().max(1.0);
         self.cell_h = (lm.new_line_size * 1.15).round().max(1.0);
         self.ascent = lm.ascent + (self.cell_h - lm.new_line_size) / 2.0;
+    }
+
+    /// Pick up a changed global font/size; returns the new grid size.
+    pub fn reapply(&mut self) -> Option<(usize, usize)> {
+        let (font, px) = appearance();
+        self.font = font;
+        self.default_px = px;
+        self.font_px = px;
+        self.measure(self.scale);
+        let (w, h) = self.area;
+        self.resize(w, h, self.scale)
     }
 
     pub fn cols(&self) -> usize { self.term.columns() }
@@ -192,7 +219,7 @@ impl TermState {
 
     /// Ctrl +/-/0: change this terminal's font size; returns the new grid size.
     pub fn zoom(&mut self, delta: f32) -> Option<(usize, usize)> {
-        self.font_px = if delta == 0.0 { FONT_PX } else { (self.font_px + delta).clamp(8.0, 40.0) };
+        self.font_px = if delta == 0.0 { self.default_px } else { (self.font_px + delta).clamp(8.0, 40.0) };
         self.measure(self.scale);
         let (w, h) = self.area;
         self.resize(w, h, self.scale)

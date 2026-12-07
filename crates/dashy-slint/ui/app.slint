@@ -32,7 +32,7 @@ export global Theme {
 }
 
 export struct SidebarRow { kind: int, text: string, detail: string, status: int, selected: bool, collapsed: bool, can-a: bool, can-b: bool, running: bool }
-export struct PaneView { title: string, sub: string, status: int, active: bool, running: bool, frame: image }
+export struct PaneView { title: string, sub: string, status: int, active: bool, running: bool, frame: image, fx: float, fw: float }
 export struct MenuItem { text: string, hint: string, danger: bool }
 export struct SavedRow { label: string, command: string }
 export struct PickRow { kind: int, text: string, detail: string, checked: bool }
@@ -156,6 +156,33 @@ component DlgButtons inherits HorizontalLayout {
     Btn { label: root.submit; fill: root.danger ? Theme.danger : Theme.accent; fg: #ffffff; clicked => { root.ok(); } }
 }
 
+component WinBtn inherits Rectangle {
+    in property <image> icon;
+    in property <bool> danger;
+    callback clicked;
+    width: 46px;
+    background: ta.has-hover ? (danger ? #e5484d : Theme.surface-hover) : transparent;
+    Image {
+        source: root.icon;
+        colorize: (root.danger && ta.has-hover) ? #ffffff : Theme.text-dim;
+        width: 14px;
+        height: 14px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Grip inherits Rectangle {
+    in property <MouseCursor> cursor;
+    in property <int> ht;
+    callback begin(int);
+    TouchArea {
+        mouse-cursor: root.cursor;
+        pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.begin(root.ht); } }
+    }
+}
+
 component SideRow inherits Rectangle {
     in property <SidebarRow> data;
     callback clicked();
@@ -245,10 +272,11 @@ component SideRow inherits Rectangle {
 
 export component App inherits Window {
     title: "Dashy";
+    no-frame: true;
     background: Theme.bg;
     default-font-family: "Cascadia Mono";
-    min-width: 760px;
-    min-height: 420px;
+    min-width: 900px;
+    min-height: 560px;
     preferred-width: 1200px;
     preferred-height: 760px;
 
@@ -266,6 +294,15 @@ export component App inherits Window {
     in property <bool> tile-header;
     in property <int> view-cols: 1;
     in property <float> scale: 1;
+    in property <bool> maximized;
+    in-out property <length> sidebar-w: 268px;
+    in-out property <bool> sidebar-collapsed;
+    in property <int> group-layout;
+    in property <bool> appearance-open;
+    in property <int> term-font-px: 15;
+    in property <[string]> font-presets;
+    in property <int> font-selected;
+    in-out property <string> font-custom;
 
     in property <bool> menu-open;
     in property <length> menu-x;
@@ -314,6 +351,19 @@ export component App inherits Window {
     callback pane-resized(int, length, length);
     callback pane-scrolled(int, float);
     callback pane-pointer(int, int, length, length);
+    callback win-drag();
+    callback win-resize(int);
+    callback win-minimize();
+    callback win-maximize();
+    callback win-close();
+    callback prefs-changed();
+    callback open-appearance();
+    callback close-appearance();
+    callback appearance-step(int);
+    callback appearance-font(int);
+    callback appearance-custom(string);
+    callback set-layout(int);
+    callback divider-moved(int, length, length);
 
     public function focus-main() { fs.focus(); }
     changed dialog-kind => {
@@ -327,6 +377,9 @@ export component App inherits Window {
         key-pressed(e) => {
             if (root.dialog-kind != 0) {
                 if (e.text == Key.Escape) { root.dialog-cancel(); accept } else { reject }
+            } else if (root.appearance-open) {
+                if (e.text == Key.Escape) { root.close-appearance(); }
+                accept
             } else if (root.menu-open) {
                 if (e.text == Key.Escape) { root.menu-closed(); }
                 accept
@@ -335,14 +388,106 @@ export component App inherits Window {
                 accept
             }
         }
+        VerticalLayout {
+        // ── Title bar ──────────────────────────────────────────────
+        Rectangle {
+            height: 36px;
+            background: Theme.bg;
+            TouchArea {
+                pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.win-drag(); } }
+                double-clicked => { root.win-maximize(); }
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                spacing: 8px;
+                Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: Theme.accent;
+                    Text { text: "D"; color: #ffffff; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Text { text: "Dashy"; color: Theme.text-dim; font-size: 12px; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+                Btn {
+                    label: "Aa";
+                    height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    fill: transparent;
+                    clicked => { root.open-appearance(); }
+                }
+                Rectangle {
+                    width: 30px;
+                    IconBtn {
+                        icon: @image-url("../assets/icons/sidebar.svg");
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.sidebar-collapsed = !root.sidebar-collapsed; root.prefs-changed(); }
+                    }
+                }
+                Rectangle { width: 1px; height: 16px; y: (parent.height - self.height) / 2; background: Theme.hairline; }
+                WinBtn { icon: @image-url("../assets/icons/win-min.svg"); clicked => { root.win-minimize(); } }
+                WinBtn { icon: root.maximized ? @image-url("../assets/icons/win-restore.svg") : @image-url("../assets/icons/win-max.svg"); clicked => { root.win-maximize(); } }
+                WinBtn { icon: @image-url("../assets/icons/win-close.svg"); danger: true; clicked => { root.win-close(); } }
+            }
+        }
         HorizontalLayout {
             // ── Sidebar ────────────────────────────────────────────────
             Rectangle {
-                width: 268px;
+                width: root.sidebar-collapsed ? 52px : root.sidebar-w;
                 background: Theme.bg;
-                VerticalLayout {
+                // Collapsed: an icon rail with one status dot per service.
+                if root.sidebar-collapsed: VerticalLayout {
+                    padding-top: 8px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 4px;
+                    alignment: LayoutAlignment.start;
+                    for r[i] in root.rows: Rectangle {
+                        height: (r.kind == 1 || r.kind == 5) ? 28px : 0px;
+                        visible: r.kind == 1 || r.kind == 5;
+                        border-radius: 6px;
+                        background: r.selected ? Theme.surface-active : (rta.has-hover ? Theme.surface : transparent);
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 4px;
+                            background: Theme.status-color(r.status);
+                        }
+                        rta := TouchArea { clicked => { root.row-clicked(i); } }
+                    }
+                }
+                Rectangle {
+                    visible: !root.sidebar-collapsed;
+                    x: parent.width - 3px;
+                    width: 6px;
+                    height: parent.height;
+                    property <length> start-x;
+                    property <length> start-w;
+                    TouchArea {
+                        mouse-cursor: MouseCursor.col-resize;
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down) {
+                                parent.start-x = self.absolute-position.x + self.mouse-x;
+                                parent.start-w = root.sidebar-w;
+                            } else if (e.kind == PointerEventKind.up) {
+                                root.prefs-changed();
+                            }
+                        }
+                        moved => {
+                            if (self.pressed) {
+                                root.sidebar-w = max(190px, min(480px, parent.start-w + (self.absolute-position.x + self.mouse-x - parent.start-x)));
+                            }
+                        }
+                        double-clicked => { root.sidebar-w = 268px; root.prefs-changed(); }
+                    }
+                }
+                if !root.sidebar-collapsed: VerticalLayout {
                     padding: 10px;
-                    padding-top: 12px;
+                    padding-top: 6px;
                     spacing: 6px;
                     Flickable {
                         VerticalLayout {
@@ -409,6 +554,9 @@ export component App inherits Window {
                         if root.is-group: HorizontalLayout {
                             spacing: 8px;
                             alignment: end;
+                            IconBtn { icon: @image-url("../assets/icons/layout-grid.svg"); fg: root.group-layout == 0 ? Theme.accent-soft : Theme.text-dim; y: (parent.height - self.height) / 2; clicked => { root.set-layout(0); } }
+                            IconBtn { icon: @image-url("../assets/icons/layout-cols.svg"); fg: root.group-layout == 1 ? Theme.accent-soft : Theme.text-dim; y: (parent.height - self.height) / 2; clicked => { root.set-layout(1); } }
+                            IconBtn { icon: @image-url("../assets/icons/layout-rows.svg"); fg: root.group-layout == 2 ? Theme.accent-soft : Theme.text-dim; y: (parent.height - self.height) / 2; clicked => { root.set-layout(2); } }
                             Btn { label: "Start all"; icon: @image-url("../assets/icons/play.svg"); fill: Theme.accent; fg: #ffffff; enabled: root.can-start-all; clicked => { root.start-all(); } }
                             Btn { label: "Stop all"; icon: @image-url("../assets/icons/stop.svg"); fill: Theme.danger-bg; fg: Theme.danger; enabled: root.can-stop-all; clicked => { root.stop-all(); } }
                         }
@@ -421,6 +569,26 @@ export component App inherits Window {
                     property <length> gap: 8px;
                     property <length> tw: (self.width - (self.cols - 1) * self.gap) / self.cols;
                     property <length> th: (self.height - (self.rws - 1) * self.gap) / self.rws;
+                    for p[i] in root.panes: Rectangle {
+                        visible: !root.is-group && i > 0;
+                        x: p.fx * area.width - 5px;
+                        y: 0px;
+                        width: 10px;
+                        height: area.height;
+                        property <length> last-x;
+                        TouchArea {
+                            mouse-cursor: MouseCursor.col-resize;
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down) { parent.last-x = self.absolute-position.x + self.mouse-x; }
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    root.divider-moved(i, self.absolute-position.x + self.mouse-x - parent.last-x, area.width);
+                                    parent.last-x = self.absolute-position.x + self.mouse-x;
+                                }
+                            }
+                        }
+                    }
                     Text {
                         visible: !root.has-view;
                         text: "Select a service from the sidebar";
@@ -436,10 +604,10 @@ export component App inherits Window {
                         vertical-alignment: center;
                     }
                     for p[i] in root.panes: Rectangle {
-                        x: Math.mod(i, area.cols) * (area.tw + area.gap);
-                        y: Math.floor(i / area.cols) * (area.th + area.gap);
-                        width: area.tw;
-                        height: area.th;
+                        x: root.is-group ? Math.mod(i, area.cols) * (area.tw + area.gap) : p.fx * area.width + (i == 0 ? 0px : area.gap / 2);
+                        y: root.is-group ? Math.floor(i / area.cols) * (area.th + area.gap) : 0px;
+                        width: root.is-group ? area.tw : p.fw * area.width - (i == 0 ? 0px : area.gap / 2) - (i == root.panes.length - 1 ? 0px : area.gap / 2);
+                        height: root.is-group ? area.th : area.height;
                         background: Theme.term-bg;
                         border-radius: 8px;
                         border-width: 1px;
@@ -532,6 +700,8 @@ export component App inherits Window {
             }
         }
 
+        }
+
         // ── Context / dropdown menu ──────────────────────────────────
         Rectangle {
             visible: root.menu-open;
@@ -564,6 +734,62 @@ export component App inherits Window {
                         }
                         mta := TouchArea { clicked => { root.menu-picked(i); } }
                     }
+                }
+            }
+        }
+
+        // ── Appearance popover ───────────────────────────────────────
+        Rectangle {
+            visible: root.appearance-open;
+            width: root.width;
+            height: root.height;
+            TouchArea {
+                pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.close-appearance(); } }
+            }
+            Rectangle {
+                x: root.width - 276px;
+                y: 40px;
+                width: 264px;
+                height: 340px;
+                background: Theme.surface-hover;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                TouchArea { }
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    Label { text: "TERMINAL SIZE"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        height: 30px;
+                        Btn { label: "−"; width: 40px; clicked => { root.appearance-step(-1); } }
+                        Text { text: root.term-font-px + "px"; color: Theme.text; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
+                        Btn { label: "+"; width: 40px; clicked => { root.appearance-step(1); } }
+                    }
+                    Label { text: "TERMINAL FONT"; }
+                    for f[i] in root.font-presets: Rectangle {
+                        height: 28px;
+                        border-radius: 5px;
+                        background: fta.has-hover ? Theme.surface-active : transparent;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            spacing: 8px;
+                            Rectangle {
+                                width: 12px;
+                                height: 12px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: i == root.font-selected ? Theme.accent : Theme.text-faint;
+                                background: i == root.font-selected ? Theme.accent : transparent;
+                            }
+                            Text { text: f; color: Theme.text; font-size: 12.5px; vertical-alignment: center; }
+                        }
+                        fta := TouchArea { clicked => { root.appearance-font(i); } }
+                    }
+                    Field { text <=> root.font-custom; placeholder: "Any installed font…"; edited(t) => { root.appearance-custom(t); } }
+                    Text { text: "Monospaced only. Ctrl + / Ctrl − resize the active terminal."; color: Theme.text-faint; font-size: 10.5px; wrap: word-wrap; }
                 }
             }
         }
@@ -700,5 +926,15 @@ export component App inherits Window {
                 DlgButtons { submit: "Delete"; danger: true; cancel => { root.dialog-cancel(); } ok => { root.dialog-submit(); } }
             }
         }
+
+        // ── Resize grips (frameless window) ──────────────────────────
+        Grip { x: 0px; y: 8px; width: 5px; height: root.height - 16px; cursor: MouseCursor.ew-resize; ht: 10; visible: !root.maximized; begin(h) => { root.win-resize(h); } }
+        Grip { x: root.width - 5px; y: 8px; width: 5px; height: root.height - 16px; cursor: MouseCursor.ew-resize; ht: 11; visible: !root.maximized; begin(h) => { root.win-resize(h); } }
+        Grip { x: 8px; y: 0px; width: root.width - 16px; height: 4px; cursor: MouseCursor.ns-resize; ht: 12; visible: !root.maximized; begin(h) => { root.win-resize(h); } }
+        Grip { x: 8px; y: root.height - 5px; width: root.width - 16px; height: 5px; cursor: MouseCursor.ns-resize; ht: 15; visible: !root.maximized; begin(h) => { root.win-resize(h); } }
+        Grip { x: 0px; y: 0px; width: 8px; height: 8px; cursor: MouseCursor.nwse-resize; ht: 13; visible: !root.maximized; begin(h) => { root.win-resize(h); } }
+        Grip { x: root.width - 8px; y: 0px; width: 8px; height: 8px; cursor: MouseCursor.nesw-resize; ht: 14; visible: !root.maximized; begin(h) => { root.win-resize(h); } }
+        Grip { x: 0px; y: root.height - 8px; width: 8px; height: 8px; cursor: MouseCursor.nesw-resize; ht: 16; visible: !root.maximized; begin(h) => { root.win-resize(h); } }
+        Grip { x: root.width - 8px; y: root.height - 8px; width: 8px; height: 8px; cursor: MouseCursor.nwse-resize; ht: 17; visible: !root.maximized; begin(h) => { root.win-resize(h); } }
     }
 }

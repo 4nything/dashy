@@ -2,6 +2,9 @@
 //! per service, group views. Single UI thread owns the `Model`; PTY reader
 //! threads only touch a pane's `Arc<Mutex<TermState>>` and ping the UI to redraw.
 
+mod fonts;
+mod platform;
+mod prefs;
 mod term;
 
 use std::cell::RefCell;
@@ -61,6 +64,8 @@ struct Service {
     cfg: PersistedService,
     panes: Vec<Pane>,
     active: usize,
+    /// Relative widths of the split panes (same length as `panes`).
+    weights: Vec<f32>,
 }
 
 struct AppEntry {
@@ -123,6 +128,11 @@ enum MenuAct {
     SplitService(String),
     DeleteService(String),
     RemoveMember(String, String),
+    MoveApp(String, i32),
+    MoveService(String, i32),
+    MoveGroup(String, i32),
+    MoveMember(String, String, i32),
+    AddToGroup(String, String),
     RestartPane(String),
     ClosePane(String, usize),
     RunSaved(String, String),
@@ -149,6 +159,8 @@ struct Model {
     picks_model: Rc<VecModel<PickRow>>,
     next_id: u64,
     config_path: PathBuf,
+    prefs: prefs::Prefs,
+    prefs_path: PathBuf,
 }
 
 thread_local! {
@@ -217,6 +229,13 @@ fn split_command(line: &str) -> Vec<String> {
     out
 }
 
+fn move_item<T>(v: &mut [T], i: usize, dir: i32) {
+    let j = i as i32 + dir;
+    if j >= 0 && (j as usize) < v.len() {
+        v.swap(i, j as usize);
+    }
+}
+
 fn is_running(s: Status) -> bool {
     s == Status::Running
 }
@@ -253,7 +272,7 @@ impl Model {
 
     fn make_service(&mut self, cfg: PersistedService) -> Service {
         let pane = self.new_pane();
-        Service { cfg, panes: vec![pane], active: 0 }
+        Service { cfg, panes: vec![pane], active: 0, weights: vec![1.0] }
     }
 
     // ── lookups ───────────────────────────────────────────────────────────
@@ -496,6 +515,7 @@ impl Model {
             let pane = self.new_pane();
             if let Some(s) = self.svc_mut(sid) {
                 s.panes.push(pane);
+                s.weights = vec![1.0];
                 s.active = 0;
             }
         }
@@ -570,6 +590,7 @@ impl Model {
         if let Some(s) = self.svc_mut(sid) {
             s.panes.push(pane);
             s.active = s.panes.len() - 1;
+            s.weights = vec![1.0; s.panes.len()];
         }
         self.sync_ui();
     }
@@ -580,8 +601,12 @@ impl Model {
         let fresh = self.new_pane();
         if let Some(s) = self.svc_mut(sid) {
             s.panes.remove(idx);
+            if idx < s.weights.len() {
+                s.weights.remove(idx);
+            }
             if s.panes.is_empty() {
                 s.panes.push(fresh);
+                s.weights = vec![1.0];
                 s.active = 0;
             } else if s.active > idx {
                 s.active -= 1;
@@ -846,8 +871,16 @@ impl Model {
                 ui.set_has_saved(!s.cfg.saved_commands.is_empty());
                 ui.set_tile_header(s.panes.len() > 1);
                 ui.set_view_cols(s.panes.len().max(1) as i32);
+                let n = s.panes.len();
+                let ws: Vec<f32> = if s.weights.len() == n { s.weights.clone() } else { vec![1.0; n] };
+                let sum: f32 = ws.iter().sum::<f32>().max(0.0001);
+                let mut cum = 0.0;
                 for (i, p) in s.panes.iter().enumerate() {
+                    let (fx, fw) = (cum / sum, ws[i] / sum);
+                    cum += ws[i];
                     views.push(PaneView {
+                        fx,
+                        fw,
                         title: format!("{}: {}", i + 1, Self::proc_name(p)).into(),
                         sub: p.last_cmd.clone().unwrap_or_default().into(),
                         status: p.status as i32,
@@ -872,10 +905,18 @@ impl Model {
                 ui.set_can_stop_all(running > 0);
                 ui.set_tile_header(true);
                 let n = members.len().max(1);
-                ui.set_view_cols((n as f32).sqrt().ceil() as i32);
+                let layout = self.prefs.group_layouts.get(&gid).copied().unwrap_or(0);
+                ui.set_group_layout(layout);
+                ui.set_view_cols(match layout {
+                    1 => n as i32,
+                    2 => 1,
+                    _ => (n as f32).sqrt().ceil() as i32,
+                });
                 for (i, s) in members.iter().enumerate() {
                     let Some(p) = s.panes.get(s.active).or(s.panes.first()) else { continue };
                     views.push(PaneView {
+                        fx: 0.0,
+                        fw: 1.0,
                         title: s.cfg.name.clone().into(),
                         sub: command_line(&s.cfg).into(),
                         status: p.status as i32,
@@ -1035,20 +1076,39 @@ impl Model {
     fn row_menu(&mut self, i: usize, x: f32, y: f32) {
         let it = |t: &str, d: bool, a: MenuAct| (t.to_string(), String::new(), d, a);
         let items = match self.row(i) {
-            Some(RowRef::Group(gid)) => vec![it("Edit group…", false, MenuAct::EditGroup(gid.clone())), it("Delete group…", true, MenuAct::DeleteGroup(gid))],
+            Some(RowRef::Group(gid)) => vec![
+                it("Edit group…", false, MenuAct::EditGroup(gid.clone())),
+                it("Move up", false, MenuAct::MoveGroup(gid.clone(), -1)),
+                it("Move down", false, MenuAct::MoveGroup(gid.clone(), 1)),
+                it("Delete group…", true, MenuAct::DeleteGroup(gid)),
+            ],
             Some(RowRef::App(aid)) => vec![
                 it("Add service…", false, MenuAct::AddService(aid.clone())),
                 it("Rename…", false, MenuAct::RenameApp(aid.clone())),
+                it("Move up", false, MenuAct::MoveApp(aid.clone(), -1)),
+                it("Move down", false, MenuAct::MoveApp(aid.clone(), 1)),
                 it("Delete app…", true, MenuAct::DeleteApp(aid)),
             ],
-            Some(RowRef::Service(sid)) => vec![
-                it("Edit…", false, MenuAct::EditService(sid.clone())),
-                it("Split terminal", false, MenuAct::SplitService(sid.clone())),
-                it("Delete", true, MenuAct::DeleteService(sid)),
-            ],
+            Some(RowRef::Service(sid)) => {
+                let mut v = vec![
+                    it("Edit…", false, MenuAct::EditService(sid.clone())),
+                    it("Split terminal", false, MenuAct::SplitService(sid.clone())),
+                    it("Move up", false, MenuAct::MoveService(sid.clone(), -1)),
+                    it("Move down", false, MenuAct::MoveService(sid.clone(), 1)),
+                ];
+                for g in &self.groups {
+                    if !g.service_ids.contains(&sid) {
+                        v.push(it(&format!("Add to group: {}", g.name), false, MenuAct::AddToGroup(sid.clone(), g.id.clone())));
+                    }
+                }
+                v.push(it("Delete", true, MenuAct::DeleteService(sid)));
+                v
+            }
             Some(RowRef::Member(gid, sid)) => vec![
                 it("Edit…", false, MenuAct::EditService(sid.clone())),
                 it("Split terminal", false, MenuAct::SplitService(sid.clone())),
+                it("Move up", false, MenuAct::MoveMember(gid.clone(), sid.clone(), -1)),
+                it("Move down", false, MenuAct::MoveMember(gid.clone(), sid.clone(), 1)),
                 it("Remove from group", false, MenuAct::RemoveMember(gid, sid)),
             ],
             Some(RowRef::PaneRow(sid, idx)) => {
@@ -1136,6 +1196,47 @@ impl Model {
             MenuAct::RemoveMember(g, s) => {
                 if let Some(g) = self.groups.iter_mut().find(|x| x.id == g) {
                     g.service_ids.retain(|x| *x != s);
+                }
+                self.save();
+                self.sync_ui();
+            }
+            MenuAct::MoveApp(id, d) => {
+                if let Some(i) = self.apps.iter().position(|a| a.id == id) {
+                    move_item(&mut self.apps, i, d);
+                }
+                self.save();
+                self.sync_ui();
+            }
+            MenuAct::MoveGroup(id, d) => {
+                if let Some(i) = self.groups.iter().position(|a| a.id == id) {
+                    move_item(&mut self.groups, i, d);
+                }
+                self.save();
+                self.sync_ui();
+            }
+            MenuAct::MoveService(id, d) => {
+                for a in &mut self.apps {
+                    if let Some(i) = a.services.iter().position(|s| s.cfg.id == id) {
+                        move_item(&mut a.services, i, d);
+                    }
+                }
+                self.save();
+                self.sync_ui();
+            }
+            MenuAct::MoveMember(g, s, d) => {
+                if let Some(g) = self.groups.iter_mut().find(|x| x.id == g) {
+                    if let Some(i) = g.service_ids.iter().position(|x| *x == s) {
+                        move_item(&mut g.service_ids, i, d);
+                    }
+                }
+                self.save();
+                self.sync_ui();
+            }
+            MenuAct::AddToGroup(s, g) => {
+                if let Some(g) = self.groups.iter_mut().find(|x| x.id == g) {
+                    if !g.service_ids.contains(&s) {
+                        g.service_ids.push(s);
+                    }
                 }
                 self.save();
                 self.sync_ui();
@@ -1432,6 +1533,108 @@ impl Model {
         }
     }
 
+    // ── prefs / appearance ────────────────────────────────────────────────
+
+    fn save_prefs(&self) {
+        prefs::save(&self.prefs_path, &self.prefs);
+    }
+
+    fn push_appearance_props(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        ui.set_term_font_px(self.prefs.term_font_px.round() as i32);
+        let sel = if self.prefs.font.trim().is_empty() {
+            0
+        } else {
+            fonts::PRESETS.iter().position(|(l, _)| l.eq_ignore_ascii_case(self.prefs.font.trim())).map(|i| i as i32).unwrap_or(-1)
+        };
+        ui.set_font_selected(sel);
+        ui.set_font_custom(if sel == -1 { self.prefs.font.clone().into() } else { "".into() });
+    }
+
+    /// Re-read the global font/size into every terminal and resize their PTYs.
+    fn reapply_fonts(&mut self) {
+        term::set_appearance(&self.prefs.font, self.prefs.term_font_px);
+        let ids: Vec<String> = self.apps.iter().flat_map(|a| a.services.iter()).flat_map(|s| s.panes.iter()).map(|p| p.id.clone()).collect();
+        for id in ids {
+            let size = self.find_pane(&id).and_then(|p| p.shared.term.lock().unwrap().reapply());
+            if let (Some((c, r)), Some(pty)) = (size, self.pty_id_of(&id)) {
+                let _ = self.registry.resize(&pty, c as u16, r as u16);
+            }
+        }
+        self.push_appearance_props();
+        self.save_prefs();
+        self.sync_ui();
+    }
+
+    fn appearance_step(&mut self, d: i32) {
+        self.prefs.term_font_px = (self.prefs.term_font_px + d as f32).clamp(9.0, 28.0);
+        self.reapply_fonts();
+    }
+
+    fn appearance_font(&mut self, i: usize) {
+        if let Some((label, file)) = fonts::PRESETS.get(i) {
+            self.prefs.font = if file.is_none() { String::new() } else { label.to_string() };
+            self.reapply_fonts();
+        }
+    }
+
+    fn appearance_custom(&mut self, text: String) {
+        self.prefs.font = text;
+        self.reapply_fonts();
+    }
+
+    fn set_layout(&mut self, l: i32) {
+        if let Sel::Group(g) = self.sel.clone() {
+            self.prefs.group_layouts.insert(g, l);
+            self.save_prefs();
+            self.sync_ui();
+        }
+    }
+
+    fn store_sidebar_prefs(&mut self) {
+        if let Some(ui) = self.ui.upgrade() {
+            self.prefs.sidebar_collapsed = ui.get_sidebar_collapsed();
+            self.prefs.sidebar_width = ui.get_sidebar_w().clamp(190.0, 480.0);
+            self.save_prefs();
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_sidebar_collapsed(!ui.get_sidebar_collapsed());
+        }
+        self.store_sidebar_prefs();
+    }
+
+    /// Drag a split divider: move width between pane i-1 and i (no rebuild, so the drag survives).
+    fn divider_moved(&mut self, i: usize, dx: f32, area_w: f32) {
+        let Some(sid) = self.selected_service_id() else { return };
+        let Some(s) = self.svc_mut(&sid) else { return };
+        let n = s.panes.len();
+        if i == 0 || i >= n || area_w <= 1.0 {
+            return;
+        }
+        if s.weights.len() != n {
+            s.weights = vec![1.0; n];
+        }
+        let sum: f32 = s.weights.iter().sum();
+        let min = sum * 0.12;
+        let d = dx / area_w * sum;
+        let (a, b) = (s.weights[i - 1], s.weights[i]);
+        let d = d.clamp(min - a, b - min);
+        s.weights[i - 1] = a + d;
+        s.weights[i] = b - d;
+        let mut cum = 0.0;
+        let fr: Vec<(f32, f32)> = s.weights.iter().map(|w| { let r = (cum / sum, w / sum); cum += w; r }).collect();
+        for (j, (fx, fw)) in fr.into_iter().enumerate() {
+            if let Some(mut row) = self.panes_model.row_data(j) {
+                row.fx = fx;
+                row.fw = fw;
+                self.panes_model.set_row_data(j, row);
+            }
+        }
+    }
+
     // ── clipboard / keys ──────────────────────────────────────────────────
 
     fn copy(&mut self, id: &str) -> bool {
@@ -1462,6 +1665,10 @@ impl Model {
             eprintln!("key {:?} ctrl={ctrl} shift={shift} alt={alt}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
         }
         let is = |k: &str| text.eq_ignore_ascii_case(k);
+        if ctrl && !shift && (is("b") || text == "\u{2}") {
+            self.toggle_sidebar();
+            return;
+        }
         if ctrl && shift && (text == "5" || text == "%") {
             if let Some(sid) = self.selected_service_id() {
                 self.add_pane(&sid);
@@ -1506,7 +1713,28 @@ impl Model {
     }
 }
 
+fn tray_image() -> Option<tray_icon::Icon> {
+    let dec = png::Decoder::new(std::io::Cursor::new(&include_bytes!("../assets/icon.png")[..]));
+    let mut r = dec.read_info().ok()?;
+    let mut buf = vec![0; r.output_buffer_size()];
+    let info = r.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    tray_icon::Icon::from_rgba(buf[..info.buffer_size()].to_vec(), info.width, info.height).ok()
+}
+
+fn show_window(ui: &App) {
+    let _ = ui.show();
+    ui.window().set_minimized(false);
+    platform::focus(ui.window());
+}
+
 fn main() {
+    // Tests/screenshots set DASHY_CONFIG and must not collide with (or steal focus from) a real instance.
+    if std::env::var_os("DASHY_CONFIG").is_none() && !platform::single_instance() {
+        return;
+    }
     let app = App::new().unwrap();
     let registry = PtyRegistry::default();
     let rows = Rc::new(VecModel::<SidebarRow>::default());
@@ -1521,6 +1749,14 @@ fn main() {
     app.set_d_picks(ModelRc::from(picks_model.clone()));
 
     let path = config_path();
+    let prefs_path = prefs::path_for(&path);
+    let prefs = prefs::load(&prefs_path);
+    term::set_appearance(&prefs.font, prefs.term_font_px);
+    app.set_sidebar_w(prefs.sidebar_width);
+    app.set_sidebar_collapsed(prefs.sidebar_collapsed);
+    app.set_font_presets(ModelRc::from(Rc::new(VecModel::from(
+        fonts::PRESETS.iter().map(|(l, _)| slint::SharedString::from(*l)).collect::<Vec<_>>(),
+    ))));
     let cfg = config::load(&path).unwrap_or_else(|e| {
         eprintln!("config: {e}");
         Default::default()
@@ -1543,6 +1779,8 @@ fn main() {
         picks_model,
         next_id: 0,
         config_path: path,
+        prefs,
+        prefs_path,
     };
     for a in cfg.apps {
         let mut services = vec![];
@@ -1557,6 +1795,7 @@ fn main() {
     if let Some(id) = model.apps.iter().flat_map(|a| a.services.first()).next().map(|s| s.cfg.id.clone()) {
         model.sel = Sel::Service(id);
     }
+    model.push_appearance_props();
     model.sync_ui();
     MODEL.with(|m| *m.borrow_mut() = Some(model));
 
@@ -1741,12 +1980,121 @@ fn main() {
     });
     app.on_pick_toggle(|i| defer(move |m| m.pick_toggle(i as usize)));
 
+    // Appearance, layout, sidebar prefs, split dividers
+    app.on_prefs_changed(|| defer(|m| m.store_sidebar_prefs()));
+    app.on_open_appearance({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_appearance_open(true);
+            }
+        }
+    });
+    app.on_close_appearance({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_appearance_open(false);
+                ui.invoke_focus_main();
+            }
+        }
+    });
+    app.on_appearance_step(|d| defer(move |m| m.appearance_step(d)));
+    app.on_appearance_font(|i| defer(move |m| m.appearance_font(i as usize)));
+    app.on_appearance_custom(|t| defer(move |m| m.appearance_custom(t.to_string())));
+    app.on_set_layout(|l| defer(move |m| m.set_layout(l)));
+    app.on_divider_moved(|i, dx, w| {
+        with(|m| m.divider_moved(i as usize, dx, w));
+    });
+
+    // Window chrome (frameless): native move/resize loops via Win32, tray on close.
+    app.on_win_drag({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.window().is_maximized() {
+                    platform::begin_nc(ui.window(), 2);
+                }
+            }
+        }
+    });
+    app.on_win_resize({
+        let weak = weak.clone();
+        move |ht| {
+            if let Some(ui) = weak.upgrade() {
+                platform::begin_nc(ui.window(), ht as usize);
+            }
+        }
+    });
+    app.on_win_minimize({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().set_minimized(true);
+            }
+        }
+    });
+    app.on_win_maximize({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let w = ui.window();
+                w.set_maximized(!w.is_maximized());
+                ui.set_maximized(w.is_maximized());
+            }
+        }
+    });
+    app.on_win_close({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.hide();
+            }
+        }
+    });
+    app.window().on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+
+    // Tray: Show / Hide / Quit; left click shows the window.
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem as TrayItem, PredefinedMenuItem};
+    let (mi_show, mi_hide, mi_quit) = (TrayItem::new("Show Dashy", true, None), TrayItem::new("Hide", true, None), TrayItem::new("Quit", true, None));
+    let menu = Menu::new();
+    let _ = menu.append_items(&[&mi_show, &mi_hide, &PredefinedMenuItem::separator(), &mi_quit]);
+    let mut tray_builder = tray_icon::TrayIconBuilder::new().with_tooltip("Dashy").with_menu(Box::new(menu)).with_menu_on_left_click(false);
+    if let Some(icon) = tray_image() {
+        tray_builder = tray_builder.with_icon(icon);
+    }
+    let _tray = tray_builder.build().map_err(|e| eprintln!("tray: {e}")).ok();
+    let (id_show, id_hide, id_quit) = (mi_show.id().clone(), mi_hide.id().clone(), mi_quit.id().clone());
+    let tray_timer = slint::Timer::default();
+    tray_timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), {
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_maximized(ui.window().is_maximized());
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                if ev.id == id_show {
+                    show_window(&ui);
+                } else if ev.id == id_hide {
+                    let _ = ui.hide();
+                } else if ev.id == id_quit {
+                    let _ = slint::quit_event_loop();
+                }
+            }
+            while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
+                if let tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, .. } = ev {
+                    show_window(&ui);
+                }
+            }
+        }
+    });
+
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(120), || {
         with(|m| m.tick());
     });
 
-    app.run().unwrap();
+    app.show().unwrap();
+    slint::run_event_loop_until_quit().unwrap();
     registry.kill_all();
 }
 

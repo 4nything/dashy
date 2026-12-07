@@ -6,7 +6,7 @@ build = "build.rs"
 
 [dependencies]
 dashy-core = { path = "../dashy-core" }
-slint = "=1.14"
+slint = { version = "=1.14", features = ["raw-window-handle-06"] }
 alacritty_terminal = "0.25"
 fontdue = "0.9"
 arboard = "3"
@@ -14,3 +14,24 @@ rfd = "0.15"
 
 [build-dependencies]
 slint-build = "=1.14"
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.serde_json]
+version = "1"
+
+[dependencies.tray-icon]
+version = "0.19"
+default-features = false
+
+[dependencies.png]
+version = "0.17"
+
+[dependencies.raw-window-handle]
+version = "0.6"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.59"
+features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading"]
