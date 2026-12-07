@@ -10,6 +10,7 @@ slint = "=1.14"
 alacritty_terminal = "0.25"
 fontdue = "0.9"
 arboard = "3"
+rfd = "0.15"
 
 [build-dependencies]
 slint-build = "=1.14"

@@ -1,17 +1,18 @@
-//! Dashy on Slint: sidebar of apps/services, one or more terminal panes per
-//! service. Single UI thread owns the `Model`; PTY reader threads only touch a
-//! pane's `Arc<Mutex<TermState>>` and ping the UI to redraw.
+//! Dashy on Slint: sidebar of groups/apps/services, one or more terminal panes
+//! per service, group views. Single UI thread owns the `Model`; PTY reader
+//! threads only touch a pane's `Arc<Mutex<TermState>>` and ping the UI to redraw.
 
 mod term;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dashy_core::config::{self, PersistedService};
+use dashy_core::config::{self, PersistedApp, PersistedConfig, PersistedGroup, PersistedService, SavedCommand};
 use dashy_core::pty::{PtyRegistry, SpawnRequest};
 use slint::{ComponentHandle, Model as _, ModelRc, VecModel};
 
@@ -24,6 +25,17 @@ enum Status {
     Running = 2,
     Stopping = 3,
     Crashed = 4,
+}
+
+/// Running > starting > stopping > crashed > stopped.
+fn agg(it: impl Iterator<Item = Status>) -> Status {
+    let all: Vec<Status> = it.collect();
+    for s in [Status::Running, Status::Starting, Status::Stopping, Status::Crashed] {
+        if all.contains(&s) {
+            return s;
+        }
+    }
+    Status::Stopped
 }
 
 struct Shared {
@@ -52,18 +64,89 @@ struct Service {
 }
 
 struct AppEntry {
+    id: String,
     name: String,
     collapsed: bool,
     services: Vec<Service>,
 }
 
+struct GroupEntry {
+    id: String,
+    name: String,
+    service_ids: Vec<String>,
+    collapsed: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum Sel {
+    None,
+    Service(String),
+    Group(String),
+}
+
+/// What a sidebar row stands for, parallel to the `rows` model.
+#[derive(Clone)]
+enum RowRef {
+    SectionGroups,
+    SectionApps,
+    HintGroups,
+    HintApps,
+    HintService(String),
+    Group(String),
+    Member(String, String),
+    App(String),
+    Service(String),
+    PaneRow(String, usize),
+}
+
+enum Confirm {
+    Group(String),
+    Service(String),
+    App(String),
+}
+
+enum Dlg {
+    App { edit: Option<String> },
+    Service { app: String, edit: Option<String>, saved: Vec<SavedCommand> },
+    Group { edit: Option<String>, rows: Vec<Option<String>>, picked: Vec<String> },
+    Confirm(Confirm),
+}
+
+#[derive(Clone)]
+enum MenuAct {
+    EditGroup(String),
+    DeleteGroup(String),
+    AddService(String),
+    RenameApp(String),
+    DeleteApp(String),
+    EditService(String),
+    SplitService(String),
+    DeleteService(String),
+    RemoveMember(String, String),
+    RestartPane(String),
+    ClosePane(String, usize),
+    RunSaved(String, String),
+    Copy(String),
+    Paste(String),
+}
+
 struct Model {
     apps: Vec<AppEntry>,
-    selected: Option<String>,
+    groups: Vec<GroupEntry>,
+    sel: Sel,
+    /// Pane ids shown in the main area, in on-screen order.
+    view: Vec<String>,
+    group_focus: usize,
+    row_map: Vec<RowRef>,
+    dlg: Option<Dlg>,
+    menu_acts: Vec<MenuAct>,
     registry: PtyRegistry,
     ui: slint::Weak<App>,
     rows: Rc<VecModel<SidebarRow>>,
     panes_model: Rc<VecModel<PaneView>>,
+    menu_model: Rc<VecModel<MenuItem>>,
+    saved_model: Rc<VecModel<SavedRow>>,
+    picks_model: Rc<VecModel<PickRow>>,
     next_id: u64,
     config_path: PathBuf,
 }
@@ -76,7 +159,20 @@ fn with<R>(f: impl FnOnce(&mut Model) -> R) -> Option<R> {
     MODEL.with(|m| m.borrow_mut().as_mut().map(f))
 }
 
+/// Run on the next event-loop turn. Anything that rebuilds the sidebar/pane
+/// items must not run inside one of those items' own event handlers (Slint
+/// panics with "Recursion detected").
+fn defer(f: impl FnOnce(&mut Model) + 'static) {
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        with(f);
+    });
+}
+
 fn config_path() -> PathBuf {
+    // Tests and screenshots point this at a scratch copy so they never touch the real config.
+    if let Some(p) = std::env::var_os("DASHY_CONFIG") {
+        return PathBuf::from(p);
+    }
     // Same file the Tauri build reads, so both versions share one config.
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("com.dashy.app").join("config.json")
@@ -94,7 +190,49 @@ fn command_line(svc: &PersistedService) -> String {
         .join(" ")
 }
 
+/// `npm run "my script"` -> ["npm", "run", "my script"].
+fn split_command(line: &str) -> Vec<String> {
+    let (mut out, mut cur, mut in_q, mut has) = (vec![], String::new(), false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                in_q = !in_q;
+                has = true;
+            }
+            c if c.is_whitespace() && !in_q => {
+                if has {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+fn is_running(s: Status) -> bool {
+    s == Status::Running
+}
+
+fn is_idle(s: Status) -> bool {
+    matches!(s, Status::Stopped | Status::Crashed)
+}
+
 impl Model {
+    fn new_id(&mut self) -> String {
+        self.next_id += 1;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("{t:x}-{:x}", SEQ.fetch_add(1, Ordering::Relaxed))
+    }
+
     fn new_pane(&mut self) -> Pane {
         self.next_id += 1;
         Pane {
@@ -113,9 +251,23 @@ impl Model {
         }
     }
 
-    fn selected_service(&mut self) -> Option<&mut Service> {
-        let id = self.selected.clone()?;
+    fn make_service(&mut self, cfg: PersistedService) -> Service {
+        let pane = self.new_pane();
+        Service { cfg, panes: vec![pane], active: 0 }
+    }
+
+    // ── lookups ───────────────────────────────────────────────────────────
+
+    fn svc(&self, id: &str) -> Option<&Service> {
+        self.apps.iter().flat_map(|a| a.services.iter()).find(|s| s.cfg.id == id)
+    }
+
+    fn svc_mut(&mut self, id: &str) -> Option<&mut Service> {
         self.apps.iter_mut().flat_map(|a| a.services.iter_mut()).find(|s| s.cfg.id == id)
+    }
+
+    fn svc_of_pane(&self, pane_id: &str) -> Option<&Service> {
+        self.apps.iter().flat_map(|a| a.services.iter()).find(|s| s.panes.iter().any(|p| p.id == pane_id))
     }
 
     fn find_pane(&mut self, pane_id: &str) -> Option<&mut Pane> {
@@ -127,21 +279,83 @@ impl Model {
     }
 
     fn service_status(svc: &Service) -> Status {
-        let mut best = Status::Stopped;
-        for p in &svc.panes {
-            best = match (best, p.status) {
-                (_, Status::Running) | (Status::Running, _) => Status::Running,
-                (_, Status::Starting) | (Status::Starting, _) => Status::Starting,
-                (_, Status::Stopping) | (Status::Stopping, _) => Status::Stopping,
-                (_, Status::Crashed) | (Status::Crashed, _) => Status::Crashed,
-                _ => Status::Stopped,
-            };
-        }
-        best
+        agg(svc.panes.iter().map(|p| p.status))
     }
 
+    fn status_of(&self, sid: &str) -> Status {
+        self.svc(sid).map(Self::service_status).unwrap_or(Status::Stopped)
+    }
+
+    fn selected_service_id(&self) -> Option<String> {
+        match &self.sel {
+            Sel::Service(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    fn group(&self, id: &str) -> Option<&GroupEntry> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    fn members(&self, gid: &str) -> Vec<String> {
+        self.group(gid)
+            .map(|g| g.service_ids.iter().filter(|s| self.svc(s).is_some()).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn active_pane_id(&self) -> Option<String> {
+        match &self.sel {
+            Sel::Service(id) => {
+                let s = self.svc(id)?;
+                s.panes.get(s.active).map(|p| p.id.clone())
+            }
+            Sel::Group(_) => self.view.get(self.group_focus).cloned(),
+            Sel::None => None,
+        }
+    }
+
+    fn pane_id_at(&self, i: usize) -> Option<String> {
+        self.view.get(i).cloned()
+    }
+
+    fn pty_id_of(&mut self, pane_id: &str) -> Option<String> {
+        self.find_pane(pane_id).filter(|p| p.shell_up).map(|p| format!("{}-{}", p.id, p.generation))
+    }
+
+    // ── persistence ───────────────────────────────────────────────────────
+
+    fn save(&self) {
+        let cfg = PersistedConfig {
+            apps: self
+                .apps
+                .iter()
+                .map(|a| PersistedApp {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    collapsed: a.collapsed,
+                    services: a.services.iter().map(|s| s.cfg.clone()).collect(),
+                })
+                .collect(),
+            groups: self
+                .groups
+                .iter()
+                .map(|g| PersistedGroup {
+                    id: g.id.clone(),
+                    name: g.name.clone(),
+                    service_ids: g.service_ids.clone(),
+                    collapsed: g.collapsed,
+                })
+                .collect(),
+        };
+        if let Err(e) = config::save(&self.config_path, &cfg) {
+            eprintln!("config save: {e}");
+        }
+    }
+
+    // ── shells ────────────────────────────────────────────────────────────
+
     /// Spawn the pane's shell if it isn't up. Output arrives on a reader thread.
-    fn ensure_shell(&mut self, pane_id: &str, cwd: String, env: std::collections::HashMap<String, String>) {
+    fn ensure_shell(&mut self, pane_id: &str, cwd: String, env: HashMap<String, String>) {
         let registry = self.registry.clone();
         let Some(pane) = self.find_pane(pane_id) else { return };
         if pane.shell_up {
@@ -187,6 +401,13 @@ impl Model {
         }
     }
 
+    fn ensure_for_pane(&mut self, pane_id: &str) {
+        let cfg = self.svc_of_pane(pane_id).map(|s| s.cfg.clone());
+        if let Some(cfg) = cfg {
+            self.ensure_shell(pane_id, cfg.cwd, cfg.env);
+        }
+    }
+
     fn on_exit(&mut self, pane_id: &str, gen: u64, code: u32) {
         if let Some(p) = self.find_pane(pane_id) {
             if p.generation != gen {
@@ -199,10 +420,6 @@ impl Model {
         self.sync_ui();
     }
 
-    fn pty_id_of(&mut self, pane_id: &str) -> Option<String> {
-        self.find_pane(pane_id).filter(|p| p.shell_up).map(|p| format!("{}-{}", p.id, p.generation))
-    }
-
     fn write(&mut self, pane_id: &str, data: &[u8]) {
         if let Some(id) = self.pty_id_of(pane_id) {
             let _ = self.registry.write(&id, data);
@@ -210,7 +427,7 @@ impl Model {
     }
 
     fn start_pane(&mut self, pane_id: &str, line: Option<String>) {
-        let Some(svc) = self.apps.iter().flat_map(|a| a.services.iter()).find(|s| s.panes.iter().any(|p| p.id == pane_id)) else { return };
+        let Some(svc) = self.svc_of_pane(pane_id) else { return };
         let cfg = svc.cfg.clone();
         let line = line.unwrap_or_else(|| command_line(&cfg));
         if line.trim().is_empty() {
@@ -244,6 +461,20 @@ impl Model {
         self.sync_ui();
     }
 
+    /// Restart the pane's last command (stopping first when busy).
+    fn restart_pane(&mut self, pane_id: &str) {
+        let busy = self.find_pane(pane_id).is_some_and(|p| p.shell_up && !p.shared.term.lock().unwrap().at_prompt());
+        if busy {
+            if let Some(p) = self.find_pane(pane_id) {
+                p.restart_after_stop = true;
+            }
+            self.stop_pane(pane_id);
+        } else {
+            let last = self.find_pane(pane_id).and_then(|p| p.last_cmd.clone());
+            self.start_pane(pane_id, last);
+        }
+    }
+
     /// Ctrl+C didn't bring the prompt back (cargo/wrappers on Windows never
     /// let it): Stop has to mean stop, so kill the shell and its whole tree.
     fn force_kill(&mut self, pane_id: &str) {
@@ -258,8 +489,155 @@ impl Model {
         }
     }
 
-    /// Observed activity -> status, polled by a timer (the TS version did this
-    /// on a debounce after each chunk of output).
+    // ── service / group level actions ─────────────────────────────────────
+
+    fn ensure_pane(&mut self, sid: &str) {
+        if self.svc(sid).is_some_and(|s| s.panes.is_empty()) {
+            let pane = self.new_pane();
+            if let Some(s) = self.svc_mut(sid) {
+                s.panes.push(pane);
+                s.active = 0;
+            }
+        }
+    }
+
+    fn start_service(&mut self, sid: &str, line: Option<String>) {
+        self.ensure_pane(sid);
+        let Some(s) = self.svc(sid) else { return };
+        let Some(p) = s.panes.get(s.active) else { return };
+        let id = p.id.clone();
+        self.start_pane(&id, line);
+    }
+
+    fn stop_service(&mut self, sid: &str) {
+        let ids: Vec<String> =
+            self.svc(sid).map(|s| s.panes.iter().filter(|p| !is_idle(p.status)).map(|p| p.id.clone()).collect()).unwrap_or_default();
+        for id in ids {
+            self.stop_pane(&id);
+        }
+    }
+
+    fn start_group(&mut self, gid: &str) {
+        for sid in self.members(gid) {
+            if !matches!(self.status_of(&sid), Status::Running | Status::Starting) {
+                self.start_service(&sid, None);
+            }
+        }
+    }
+
+    fn stop_group(&mut self, gid: &str) {
+        for sid in self.members(gid) {
+            if is_running(self.status_of(&sid)) {
+                self.stop_service(&sid);
+            }
+        }
+    }
+
+    fn start_app_idle(&mut self, aid: &str) {
+        let ids: Vec<String> = self
+            .apps
+            .iter()
+            .find(|a| a.id == aid)
+            .map(|a| a.services.iter().filter(|s| !is_running(Self::service_status(s))).map(|s| s.cfg.id.clone()).collect())
+            .unwrap_or_default();
+        for sid in ids {
+            self.start_service(&sid, None);
+        }
+    }
+
+    fn stop_app_running(&mut self, aid: &str) {
+        let ids: Vec<String> = self
+            .apps
+            .iter()
+            .find(|a| a.id == aid)
+            .map(|a| a.services.iter().filter(|s| is_running(Self::service_status(s))).map(|s| s.cfg.id.clone()).collect())
+            .unwrap_or_default();
+        for sid in ids {
+            self.stop_service(&sid);
+        }
+    }
+
+    fn toggle_service(&mut self, sid: &str) {
+        if is_running(self.status_of(sid)) {
+            self.stop_service(sid);
+        } else {
+            self.start_service(sid, None);
+        }
+    }
+
+    fn add_pane(&mut self, sid: &str) {
+        let pane = self.new_pane();
+        if let Some(s) = self.svc_mut(sid) {
+            s.panes.push(pane);
+            s.active = s.panes.len() - 1;
+        }
+        self.sync_ui();
+    }
+
+    fn close_pane(&mut self, sid: &str, idx: usize) {
+        let Some(id) = self.svc(sid).and_then(|s| s.panes.get(idx)).map(|p| p.id.clone()) else { return };
+        self.force_kill(&id);
+        let fresh = self.new_pane();
+        if let Some(s) = self.svc_mut(sid) {
+            s.panes.remove(idx);
+            if s.panes.is_empty() {
+                s.panes.push(fresh);
+                s.active = 0;
+            } else if s.active > idx {
+                s.active -= 1;
+            } else if s.active >= s.panes.len() {
+                s.active = s.panes.len() - 1;
+            }
+        }
+        self.sync_ui();
+    }
+
+    fn select_service(&mut self, sid: &str) {
+        self.ensure_pane(sid);
+        self.sel = Sel::Service(sid.to_string());
+        self.sync_ui();
+    }
+
+    fn select_group(&mut self, gid: &str) {
+        for sid in self.members(gid) {
+            self.ensure_pane(&sid);
+        }
+        self.sel = Sel::Group(gid.to_string());
+        self.group_focus = 0;
+        self.sync_ui();
+    }
+
+    fn kill_service_panes(&mut self, sid: &str) {
+        let ids: Vec<String> = self.svc(sid).map(|s| s.panes.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
+        for id in ids {
+            self.force_kill(&id);
+        }
+    }
+
+    fn remove_service(&mut self, sid: &str) {
+        self.kill_service_panes(sid);
+        for a in &mut self.apps {
+            a.services.retain(|s| s.cfg.id != sid);
+        }
+        for g in &mut self.groups {
+            g.service_ids.retain(|s| s != sid);
+        }
+        if self.sel == Sel::Service(sid.to_string()) {
+            self.sel = Sel::None;
+        }
+    }
+
+    fn remove_app(&mut self, aid: &str) {
+        let ids: Vec<String> =
+            self.apps.iter().find(|a| a.id == aid).map(|a| a.services.iter().map(|s| s.cfg.id.clone()).collect()).unwrap_or_default();
+        for sid in ids {
+            self.remove_service(&sid);
+        }
+        self.apps.retain(|a| a.id != aid);
+    }
+
+    // ── observed activity -> status ───────────────────────────────────────
+
     fn tick(&mut self) {
         let mut restarts = vec![];
         let mut kills = vec![];
@@ -320,7 +698,8 @@ impl Model {
             }
         }
         for id in restarts {
-            self.start_pane(&id, None);
+            let last = self.find_pane(&id).and_then(|p| p.last_cmd.clone());
+            self.start_pane(&id, last);
         }
         if changed {
             self.sync_ui();
@@ -329,119 +708,801 @@ impl Model {
 
     // ── UI sync ───────────────────────────────────────────────────────────
 
+    fn proc_name(p: &Pane) -> String {
+        p.last_cmd
+            .as_deref()
+            .and_then(|c| c.split_whitespace().next())
+            .map(|t| t.trim_matches('"').to_string())
+            .unwrap_or_else(|| "cmd".into())
+    }
+
     fn sync_ui(&mut self) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let mut rows = vec![];
-        for app in &self.apps {
+        let mut rows: Vec<SidebarRow> = vec![];
+        let mut map: Vec<RowRef> = vec![];
+        let blank = SidebarRow {
+            kind: 0,
+            text: "".into(),
+            detail: "".into(),
+            status: 0,
+            selected: false,
+            collapsed: false,
+            can_a: false,
+            can_b: false,
+            running: false,
+        };
+
+        // Groups
+        rows.push(SidebarRow { kind: 3, text: "GROUPS".into(), ..blank.clone() });
+        map.push(RowRef::SectionGroups);
+        if self.groups.is_empty() {
+            rows.push(SidebarRow { kind: 6, text: "Run several services side by side".into(), ..blank.clone() });
+            map.push(RowRef::HintGroups);
+        }
+        for g in &self.groups {
+            let members: Vec<&Service> = g.service_ids.iter().filter_map(|id| self.svc(id)).collect();
+            let st = agg(members.iter().map(|s| Self::service_status(s)));
+            let running = members.iter().filter(|s| is_running(Self::service_status(s))).count();
+            rows.push(SidebarRow {
+                kind: 4,
+                text: g.name.clone().into(),
+                detail: format!("{running}/{}", members.len()).into(),
+                status: st as i32,
+                selected: self.sel == Sel::Group(g.id.clone()),
+                collapsed: g.collapsed,
+                can_a: members.iter().any(|s| !is_running(Self::service_status(s))),
+                can_b: running > 0,
+                ..blank.clone()
+            });
+            map.push(RowRef::Group(g.id.clone()));
+            if !g.collapsed {
+                for s in &members {
+                    let st = Self::service_status(s);
+                    rows.push(SidebarRow {
+                        kind: 5,
+                        text: s.cfg.name.clone().into(),
+                        status: st as i32,
+                        selected: self.sel == Sel::Service(s.cfg.id.clone()),
+                        running: is_running(st),
+                        ..blank.clone()
+                    });
+                    map.push(RowRef::Member(g.id.clone(), s.cfg.id.clone()));
+                }
+            }
+        }
+
+        // Apps
+        rows.push(SidebarRow { kind: 3, text: "APPS".into(), ..blank.clone() });
+        map.push(RowRef::SectionApps);
+        if self.apps.is_empty() {
+            rows.push(SidebarRow { kind: 6, text: "No apps yet — create your first app →".into(), ..blank.clone() });
+            map.push(RowRef::HintApps);
+        }
+        for a in &self.apps {
+            let idle = a.services.iter().filter(|s| !is_running(Self::service_status(s))).count();
+            let running = a.services.len() - idle;
             rows.push(SidebarRow {
                 kind: 0,
-                text: app.name.clone().into(),
-                status: 0,
-                selected: false,
-                collapsed: app.collapsed,
-                badge: "".into(),
+                text: a.name.to_uppercase().into(),
+                collapsed: a.collapsed,
+                can_a: idle > 0,
+                can_b: running > 0,
+                ..blank.clone()
             });
-            if app.collapsed {
+            map.push(RowRef::App(a.id.clone()));
+            if a.collapsed {
                 continue;
             }
-            for svc in &app.services {
+            if a.services.is_empty() {
+                rows.push(SidebarRow { kind: 6, text: "no services — click to add".into(), ..blank.clone() });
+                map.push(RowRef::HintService(a.id.clone()));
+            }
+            for s in &a.services {
+                let st = Self::service_status(s);
+                let split = s.panes.len() > 1;
+                let selected_svc = self.sel == Sel::Service(s.cfg.id.clone());
                 rows.push(SidebarRow {
                     kind: 1,
-                    text: svc.cfg.name.clone().into(),
-                    status: Self::service_status(svc) as i32,
-                    selected: self.selected.as_deref() == Some(&svc.cfg.id),
-                    collapsed: false,
-                    badge: if svc.panes.len() > 1 { format!("{} panes", svc.panes.len()).into() } else { "".into() },
+                    text: s.cfg.name.clone().into(),
+                    detail: if split { format!("{}", s.panes.len()).into() } else { "".into() },
+                    status: st as i32,
+                    selected: selected_svc && !split,
+                    running: is_running(st),
+                    ..blank.clone()
                 });
+                map.push(RowRef::Service(s.cfg.id.clone()));
+                if split {
+                    for (i, p) in s.panes.iter().enumerate() {
+                        rows.push(SidebarRow {
+                            kind: 2,
+                            text: format!("{}: {}", i + 1, Self::proc_name(p)).into(),
+                            status: p.status as i32,
+                            selected: selected_svc && s.active == i,
+                            running: is_running(p.status),
+                            ..blank.clone()
+                        });
+                        map.push(RowRef::PaneRow(s.cfg.id.clone(), i));
+                    }
+                }
             }
         }
         self.rows.set_vec(rows);
+        self.row_map = map;
 
-        let sel = self.selected.clone();
-        let found = self
-            .apps
-            .iter()
-            .flat_map(|a| a.services.iter().map(move |s| (a, s)))
-            .find(|(_, s)| Some(&s.cfg.id) == sel.as_ref());
-        match found {
-            Some((app, svc)) => {
-                ui.set_has_service(true);
-                ui.set_svc_name(svc.cfg.name.clone().into());
-                ui.set_svc_app(app.name.clone().into());
-                ui.set_svc_path(svc.cfg.cwd.clone().into());
-                ui.set_svc_status(Self::service_status(svc) as i32);
-                let scale = ui.window().scale_factor();
-                ui.set_scale(scale);
-                let views: Vec<PaneView> = svc
-                    .panes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| PaneView {
-                        title: format!("pane {}", i + 1).into(),
+        // Main area
+        let scale = ui.window().scale_factor();
+        ui.set_scale(scale);
+        let mut views: Vec<PaneView> = vec![];
+        let mut view_ids: Vec<String> = vec![];
+        match self.sel.clone() {
+            Sel::Service(sid) if self.svc(&sid).is_some() => {
+                let s = self.svc(&sid).unwrap();
+                ui.set_has_view(true);
+                ui.set_is_group(false);
+                ui.set_svc_name(s.cfg.name.clone().into());
+                ui.set_svc_info(format!("{}  ·  {}", command_line(&s.cfg), s.cfg.cwd).into());
+                ui.set_svc_extra("".into());
+                ui.set_svc_status(Self::service_status(s) as i32);
+                ui.set_has_saved(!s.cfg.saved_commands.is_empty());
+                ui.set_tile_header(s.panes.len() > 1);
+                ui.set_view_cols(s.panes.len().max(1) as i32);
+                for (i, p) in s.panes.iter().enumerate() {
+                    views.push(PaneView {
+                        title: format!("{}: {}", i + 1, Self::proc_name(p)).into(),
+                        sub: p.last_cmd.clone().unwrap_or_default().into(),
                         status: p.status as i32,
-                        active: i == svc.active,
+                        active: i == s.active,
+                        running: is_running(p.status),
                         frame: slint::Image::from_rgba8(p.shared.term.lock().unwrap().render(scale)),
-                    })
-                    .collect();
-                self.panes_model.set_vec(views);
+                    });
+                    view_ids.push(p.id.clone());
+                }
             }
-            None => {
-                ui.set_has_service(false);
-                self.panes_model.set_vec(vec![]);
+            Sel::Group(gid) if self.group(&gid).is_some() => {
+                let g = self.group(&gid).unwrap();
+                let members: Vec<&Service> = g.service_ids.iter().filter_map(|id| self.svc(id)).collect();
+                let running = members.iter().filter(|s| is_running(Self::service_status(s))).count();
+                ui.set_has_view(true);
+                ui.set_is_group(true);
+                ui.set_svc_name(g.name.clone().into());
+                ui.set_svc_info("".into());
+                ui.set_svc_extra(format!("{running}/{} running", members.len()).into());
+                ui.set_svc_status(agg(members.iter().map(|s| Self::service_status(s))) as i32);
+                ui.set_can_start_all(members.iter().any(|s| !is_running(Self::service_status(s))));
+                ui.set_can_stop_all(running > 0);
+                ui.set_tile_header(true);
+                let n = members.len().max(1);
+                ui.set_view_cols((n as f32).sqrt().ceil() as i32);
+                for (i, s) in members.iter().enumerate() {
+                    let Some(p) = s.panes.get(s.active).or(s.panes.first()) else { continue };
+                    views.push(PaneView {
+                        title: s.cfg.name.clone().into(),
+                        sub: command_line(&s.cfg).into(),
+                        status: p.status as i32,
+                        active: i == self.group_focus,
+                        running: is_running(p.status),
+                        frame: slint::Image::from_rgba8(p.shared.term.lock().unwrap().render(scale)),
+                    });
+                    view_ids.push(p.id.clone());
+                }
+            }
+            _ => {
+                ui.set_has_view(false);
+                ui.set_is_group(false);
+                ui.set_tile_header(false);
             }
         }
+        self.view = view_ids;
+        self.panes_model.set_vec(views);
     }
 
     fn redraw_pane(&mut self, pane_id: &str) {
         let Some(ui) = self.ui.upgrade() else { return };
         let scale = ui.window().scale_factor();
-        let Some(svc) = self.selected_service() else { return };
-        let Some(i) = svc.panes.iter().position(|p| p.id == pane_id) else { return };
-        let img = svc.panes[i].shared.term.lock().unwrap().render(scale);
+        let Some(i) = self.view.iter().position(|p| p == pane_id) else { return };
+        let Some(img) = self.find_pane(pane_id).map(|p| p.shared.term.lock().unwrap().render(scale)) else { return };
         if let Some(mut row) = self.panes_model.row_data(i) {
             row.frame = slint::Image::from_rgba8(img);
             self.panes_model.set_row_data(i, row);
         }
     }
 
-    fn active_pane_id(&mut self) -> Option<String> {
-        let svc = self.selected_service()?;
-        svc.panes.get(svc.active).map(|p| p.id.clone())
+    // ── sidebar interaction ───────────────────────────────────────────────
+
+    fn row(&self, i: usize) -> Option<RowRef> {
+        self.row_map.get(i).cloned()
     }
 
-    fn pane_id_at(&mut self, i: usize) -> Option<String> {
-        self.selected_service()?.panes.get(i).map(|p| p.id.clone())
-    }
-
-    fn row_clicked(&mut self, idx: usize) {
-        let mut n = 0;
-        for app in &mut self.apps {
-            if n == idx {
-                app.collapsed = !app.collapsed;
-                break;
+    fn row_clicked(&mut self, i: usize) {
+        match self.row(i) {
+            Some(RowRef::HintGroups) => self.open_group_dialog(None),
+            Some(RowRef::HintApps) => self.open_app_dialog(None),
+            Some(RowRef::HintService(aid)) => self.open_service_dialog(&aid, None),
+            Some(RowRef::Group(gid)) => {
+                if self.sel == Sel::Group(gid.clone()) {
+                    if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+                        g.collapsed = !g.collapsed;
+                    }
+                    self.save();
+                    self.sync_ui();
+                } else {
+                    self.select_group(&gid);
+                }
             }
-            n += 1;
-            if app.collapsed {
+            Some(RowRef::Member(_, sid)) | Some(RowRef::Service(sid)) => self.select_service(&sid),
+            Some(RowRef::PaneRow(sid, idx)) => {
+                if let Some(s) = self.svc_mut(&sid) {
+                    s.active = idx.min(s.panes.len().saturating_sub(1));
+                }
+                self.select_service(&sid);
+            }
+            Some(RowRef::App(aid)) => {
+                if let Some(a) = self.apps.iter_mut().find(|a| a.id == aid) {
+                    a.collapsed = !a.collapsed;
+                }
+                self.save();
+                self.sync_ui();
+            }
+            _ => {}
+        }
+    }
+
+    fn row_a(&mut self, i: usize) {
+        match self.row(i) {
+            Some(RowRef::Group(gid)) => self.start_group(&gid),
+            Some(RowRef::App(aid)) => self.start_app_idle(&aid),
+            Some(RowRef::Service(sid)) | Some(RowRef::Member(_, sid)) => self.toggle_service(&sid),
+            Some(RowRef::PaneRow(sid, idx)) => {
+                if let Some(id) = self.svc(&sid).and_then(|s| s.panes.get(idx)).map(|p| p.id.clone()) {
+                    let running = self.find_pane(&id).is_some_and(|p| is_running(p.status));
+                    if running {
+                        self.stop_pane(&id);
+                    } else {
+                        self.start_pane(&id, None);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn row_b(&mut self, i: usize) {
+        match self.row(i) {
+            Some(RowRef::Group(gid)) => self.stop_group(&gid),
+            Some(RowRef::App(aid)) => self.stop_app_running(&aid),
+            Some(RowRef::Service(sid)) => {
+                self.sel = Sel::Service(sid.clone());
+                self.add_pane(&sid);
+            }
+            Some(RowRef::PaneRow(sid, idx)) => {
+                if let Some(id) = self.svc(&sid).and_then(|s| s.panes.get(idx)).map(|p| p.id.clone()) {
+                    self.restart_pane(&id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn row_c(&mut self, i: usize) {
+        match self.row(i) {
+            Some(RowRef::SectionGroups) => self.open_group_dialog(None),
+            Some(RowRef::SectionApps) => self.open_app_dialog(None),
+            Some(RowRef::App(aid)) => self.open_service_dialog(&aid, None),
+            _ => {}
+        }
+    }
+
+    fn row_d(&mut self, i: usize) {
+        match self.row(i) {
+            Some(RowRef::Member(gid, sid)) => {
+                if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+                    g.service_ids.retain(|s| *s != sid);
+                }
+                self.save();
+                self.sync_ui();
+            }
+            Some(RowRef::PaneRow(sid, idx)) => self.close_pane(&sid, idx),
+            _ => {}
+        }
+    }
+
+    // ── menus ─────────────────────────────────────────────────────────────
+
+    fn open_menu(&mut self, x: f32, y: f32, items: Vec<(String, String, bool, MenuAct)>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        if items.is_empty() {
+            return;
+        }
+        self.menu_model.set_vec(
+            items
+                .iter()
+                .map(|(t, h, d, _)| MenuItem { text: t.clone().into(), hint: h.clone().into(), danger: *d })
+                .collect::<Vec<_>>(),
+        );
+        self.menu_acts = items.into_iter().map(|i| i.3).collect();
+        ui.set_menu_x(x);
+        ui.set_menu_y(y);
+        ui.set_menu_open(true);
+    }
+
+    fn close_menu(&mut self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_menu_open(false);
+            ui.invoke_focus_main();
+        }
+    }
+
+    fn row_menu(&mut self, i: usize, x: f32, y: f32) {
+        let it = |t: &str, d: bool, a: MenuAct| (t.to_string(), String::new(), d, a);
+        let items = match self.row(i) {
+            Some(RowRef::Group(gid)) => vec![it("Edit group…", false, MenuAct::EditGroup(gid.clone())), it("Delete group…", true, MenuAct::DeleteGroup(gid))],
+            Some(RowRef::App(aid)) => vec![
+                it("Add service…", false, MenuAct::AddService(aid.clone())),
+                it("Rename…", false, MenuAct::RenameApp(aid.clone())),
+                it("Delete app…", true, MenuAct::DeleteApp(aid)),
+            ],
+            Some(RowRef::Service(sid)) => vec![
+                it("Edit…", false, MenuAct::EditService(sid.clone())),
+                it("Split terminal", false, MenuAct::SplitService(sid.clone())),
+                it("Delete", true, MenuAct::DeleteService(sid)),
+            ],
+            Some(RowRef::Member(gid, sid)) => vec![
+                it("Edit…", false, MenuAct::EditService(sid.clone())),
+                it("Split terminal", false, MenuAct::SplitService(sid.clone())),
+                it("Remove from group", false, MenuAct::RemoveMember(gid, sid)),
+            ],
+            Some(RowRef::PaneRow(sid, idx)) => {
+                let pid = self.svc(&sid).and_then(|s| s.panes.get(idx)).map(|p| p.id.clone()).unwrap_or_default();
+                vec![it("Restart", false, MenuAct::RestartPane(pid)), it("Close terminal", true, MenuAct::ClosePane(sid, idx))]
+            }
+            _ => vec![],
+        };
+        self.open_menu(x, y, items);
+    }
+
+    fn start_menu(&mut self, x: f32, y: f32) {
+        let Some(sid) = self.selected_service_id() else { return };
+        let items = self
+            .svc(&sid)
+            .map(|s| {
+                s.cfg
+                    .saved_commands
+                    .iter()
+                    .map(|c| {
+                        let (t, h) = if c.label.trim().is_empty() { (c.command.clone(), String::new()) } else { (c.label.clone(), c.command.clone()) };
+                        (t, h, false, MenuAct::RunSaved(sid.clone(), c.command.clone()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.open_menu(x, y, items);
+    }
+
+    fn pane_menu(&mut self, i: usize, x: f32, y: f32) {
+        let Some(pid) = self.pane_id_at(i) else { return };
+        let has_sel = self.find_pane(&pid).is_some_and(|p| p.shared.term.lock().unwrap().selected_text().is_some());
+        let mut items = vec![];
+        if has_sel {
+            items.push(("Copy".to_string(), "Ctrl+C".to_string(), false, MenuAct::Copy(pid.clone())));
+        }
+        items.push(("Paste".to_string(), "Ctrl+V".to_string(), false, MenuAct::Paste(pid)));
+        self.open_menu(x, y, items);
+    }
+
+    fn menu_picked(&mut self, i: usize) {
+        let Some(act) = self.menu_acts.get(i).cloned() else { return };
+        self.close_menu();
+        match act {
+            MenuAct::EditGroup(g) => self.open_group_dialog(Some(g)),
+            MenuAct::DeleteGroup(g) => {
+                let name = self.group(&g).map(|g| g.name.clone()).unwrap_or_default();
+                self.open_confirm(
+                    Confirm::Group(g),
+                    "Delete group?",
+                    format!("\"{name}\" will be removed. The services stay where they are — only the grouping is deleted."),
+                );
+            }
+            MenuAct::AddService(a) => self.open_service_dialog(&a, None),
+            MenuAct::RenameApp(a) => self.open_app_dialog(Some(a)),
+            MenuAct::DeleteApp(a) => {
+                let (name, n) = self.apps.iter().find(|x| x.id == a).map(|x| (x.name.clone(), x.services.len())).unwrap_or_default();
+                self.open_confirm(
+                    Confirm::App(a),
+                    "Delete app?",
+                    format!(
+                        "\"{name}\" and its {n} service{} will be removed. Running processes will be killed first. This can't be undone.",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+            MenuAct::EditService(s) => {
+                let app = self.apps.iter().find(|a| a.services.iter().any(|x| x.cfg.id == s)).map(|a| a.id.clone());
+                if let Some(app) = app {
+                    self.open_service_dialog(&app, Some(s));
+                }
+            }
+            MenuAct::SplitService(s) => {
+                self.sel = Sel::Service(s.clone());
+                self.add_pane(&s);
+            }
+            MenuAct::DeleteService(s) => {
+                let name = self.svc(&s).map(|x| x.cfg.name.clone()).unwrap_or_default();
+                self.open_confirm(
+                    Confirm::Service(s),
+                    "Delete service?",
+                    format!("\"{name}\" will be removed. Its terminals will be killed first. This can't be undone."),
+                );
+            }
+            MenuAct::RemoveMember(g, s) => {
+                if let Some(g) = self.groups.iter_mut().find(|x| x.id == g) {
+                    g.service_ids.retain(|x| *x != s);
+                }
+                self.save();
+                self.sync_ui();
+            }
+            MenuAct::RestartPane(p) => self.restart_pane(&p),
+            MenuAct::ClosePane(s, i) => self.close_pane(&s, i),
+            MenuAct::RunSaved(s, line) => {
+                self.sel = Sel::Service(s.clone());
+                self.start_service(&s, Some(line));
+            }
+            MenuAct::Copy(p) => {
+                self.copy(&p);
+            }
+            MenuAct::Paste(p) => self.paste(&p),
+        }
+    }
+
+    // ── dialogs ───────────────────────────────────────────────────────────
+
+    fn show_dialog(&mut self, kind: i32, title: &str, submit: &str) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        ui.set_d_title(title.into());
+        ui.set_d_submit(submit.into());
+        ui.set_d_error("".into());
+        ui.set_dialog_kind(kind);
+    }
+
+    fn close_dialog(&mut self) {
+        self.dlg = None;
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_dialog_kind(0);
+            ui.invoke_focus_main();
+        }
+    }
+
+    fn set_error(&self, msg: &str) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_d_error(msg.into());
+        }
+    }
+
+    fn open_app_dialog(&mut self, edit: Option<String>) {
+        let name = edit.as_ref().and_then(|id| self.apps.iter().find(|a| a.id == *id)).map(|a| a.name.clone()).unwrap_or_default();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_d_name(name.into());
+        }
+        let (t, s) = if edit.is_some() { ("Rename App", "Save") } else { ("Add App", "Add") };
+        self.dlg = Some(Dlg::App { edit });
+        self.show_dialog(1, t, s);
+    }
+
+    fn open_service_dialog(&mut self, app: &str, edit: Option<String>) {
+        let cfg = edit.as_ref().and_then(|id| self.svc(id)).map(|s| s.cfg.clone());
+        let Some(ui) = self.ui.upgrade() else { return };
+        let saved = cfg.as_ref().map(|c| c.saved_commands.clone()).unwrap_or_default();
+        ui.set_d_name(cfg.as_ref().map(|c| c.name.clone()).unwrap_or_default().into());
+        ui.set_d_command(cfg.as_ref().map(command_line).unwrap_or_default().into());
+        ui.set_d_cwd(cfg.as_ref().map(|c| c.cwd.clone()).unwrap_or_default().into());
+        self.saved_model.set_vec(saved.iter().map(|c| SavedRow { label: c.label.clone().into(), command: c.command.clone().into() }).collect::<Vec<_>>());
+        let (t, s) = if edit.is_some() { ("Edit Service", "Save") } else { ("Add Service", "Add") };
+        self.dlg = Some(Dlg::Service { app: app.to_string(), edit, saved });
+        self.show_dialog(2, t, s);
+    }
+
+    fn picks_rows(&self, rows: &[Option<String>], picked: &[String]) -> Vec<PickRow> {
+        let mut out = vec![];
+        for r in rows {
+            match r {
+                None => out.push(PickRow { kind: 0, text: "".into(), detail: "".into(), checked: false }),
+                Some(id) => {
+                    let s = self.svc(id).unwrap();
+                    out.push(PickRow {
+                        kind: 1,
+                        text: s.cfg.name.clone().into(),
+                        detail: command_line(&s.cfg).into(),
+                        checked: picked.contains(id),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn open_group_dialog(&mut self, edit: Option<String>) {
+        let mut rows: Vec<Option<String>> = vec![];
+        let mut heads: Vec<(usize, String)> = vec![];
+        for a in &self.apps {
+            if a.services.is_empty() {
                 continue;
             }
-            if let Some(svc) = app.services.iter().find(|_| {
-                n += 1;
-                n - 1 == idx
-            }) {
-                self.selected = Some(svc.cfg.id.clone());
-                break;
+            heads.push((rows.len(), a.name.to_uppercase()));
+            rows.push(None);
+            for s in &a.services {
+                rows.push(Some(s.cfg.id.clone()));
             }
         }
-        self.sync_ui();
+        let picked: Vec<String> = edit.as_ref().map(|g| self.members(g)).unwrap_or_default();
+        let name = edit.as_ref().and_then(|g| self.group(g)).map(|g| g.name.clone()).unwrap_or_default();
+        let mut pr = self.picks_rows(&rows, &picked);
+        for (i, t) in heads {
+            pr[i].text = t.into();
+        }
+        self.picks_model.set_vec(pr);
+        let (t, s) = if edit.is_some() { ("Edit Group", "Save") } else { ("New Group", "Create") };
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_d_name(name.into());
+            ui.set_d_count(format!("· {} selected", picked.len()).into());
+        }
+        self.dlg = Some(Dlg::Group { edit, rows, picked });
+        self.show_dialog(3, t, s);
     }
 
-    fn add_pane(&mut self) {
-        let pane = self.new_pane();
-        if let Some(svc) = self.selected_service() {
-            svc.panes.push(pane);
-            svc.active = svc.panes.len() - 1;
+    fn open_confirm(&mut self, c: Confirm, title: &str, text: String) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_d_text(text.into());
         }
-        self.sync_ui();
+        self.dlg = Some(Dlg::Confirm(c));
+        self.show_dialog(4, title, "Delete");
+    }
+
+    fn dialog_submit(&mut self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let name = ui.get_d_name().trim().to_string();
+        match self.dlg.take() {
+            None => {}
+            Some(Dlg::App { edit }) => {
+                if name.is_empty() {
+                    self.dlg = Some(Dlg::App { edit });
+                    return self.set_error("Name is required");
+                }
+                match edit {
+                    Some(id) => {
+                        if let Some(a) = self.apps.iter_mut().find(|a| a.id == id) {
+                            a.name = name;
+                        }
+                    }
+                    None => {
+                        let id = self.new_id();
+                        self.apps.push(AppEntry { id, name, collapsed: false, services: vec![] });
+                    }
+                }
+                self.save();
+                self.close_dialog();
+                self.sync_ui();
+            }
+            Some(Dlg::Service { app, edit, saved }) => {
+                let command = ui.get_d_command().trim().to_string();
+                let cwd = ui.get_d_cwd().trim().to_string();
+                let err = if name.is_empty() {
+                    Some("Name is required")
+                } else if command.is_empty() {
+                    Some("Command is required")
+                } else if cwd.is_empty() {
+                    Some("Working directory is required")
+                } else {
+                    None
+                };
+                if let Some(e) = err {
+                    self.dlg = Some(Dlg::Service { app, edit, saved });
+                    return self.set_error(e);
+                }
+                let mut toks = split_command(&command);
+                let cmd = toks.remove(0);
+                let saved: Vec<SavedCommand> = saved
+                    .into_iter()
+                    .filter(|c| !c.command.trim().is_empty())
+                    .map(|c| SavedCommand { label: c.label.trim().to_string(), command: c.command.trim().to_string(), ..c })
+                    .collect();
+                match edit {
+                    Some(id) => {
+                        if let Some(s) = self.svc_mut(&id) {
+                            s.cfg.name = name;
+                            s.cfg.command = cmd;
+                            s.cfg.args = toks;
+                            s.cfg.cwd = cwd;
+                            s.cfg.saved_commands = saved;
+                        }
+                    }
+                    None => {
+                        let id = self.new_id();
+                        let cfg = PersistedService { id: id.clone(), name, command: cmd, args: toks, cwd, env: HashMap::new(), saved_commands: saved };
+                        let svc = self.make_service(cfg);
+                        if let Some(a) = self.apps.iter_mut().find(|a| a.id == app) {
+                            a.services.push(svc);
+                            a.collapsed = false;
+                        }
+                        self.sel = Sel::Service(id);
+                    }
+                }
+                self.save();
+                self.close_dialog();
+                self.sync_ui();
+            }
+            Some(Dlg::Group { edit, rows, picked }) => {
+                let err = if name.is_empty() {
+                    Some("Name is required")
+                } else if picked.is_empty() {
+                    Some("Pick at least one service")
+                } else {
+                    None
+                };
+                if let Some(e) = err {
+                    self.dlg = Some(Dlg::Group { edit, rows, picked });
+                    return self.set_error(e);
+                }
+                match edit {
+                    Some(id) => {
+                        if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+                            g.name = name;
+                            g.service_ids = picked;
+                        }
+                    }
+                    None => {
+                        let id = self.new_id();
+                        self.groups.push(GroupEntry { id: id.clone(), name, service_ids: picked, collapsed: false });
+                        self.save();
+                        self.close_dialog();
+                        return self.select_group(&id);
+                    }
+                }
+                self.save();
+                self.close_dialog();
+                self.sync_ui();
+            }
+            Some(Dlg::Confirm(c)) => {
+                match c {
+                    Confirm::Group(id) => {
+                        self.groups.retain(|g| g.id != id);
+                        if self.sel == Sel::Group(id) {
+                            self.sel = Sel::None;
+                        }
+                    }
+                    Confirm::Service(id) => self.remove_service(&id),
+                    Confirm::App(id) => self.remove_app(&id),
+                }
+                self.save();
+                self.close_dialog();
+                self.sync_ui();
+            }
+        }
+    }
+
+    fn saved_edited(&mut self, i: usize, which: i32, text: String) {
+        if let Some(Dlg::Service { saved, .. }) = &mut self.dlg {
+            if let Some(c) = saved.get_mut(i) {
+                if which == 0 { c.label = text } else { c.command = text }
+            }
+        }
+    }
+
+    fn saved_refresh(&mut self) {
+        if let Some(Dlg::Service { saved, .. }) = &self.dlg {
+            self.saved_model.set_vec(saved.iter().map(|c| SavedRow { label: c.label.clone().into(), command: c.command.clone().into() }).collect::<Vec<_>>());
+        }
+    }
+
+    fn saved_add(&mut self) {
+        let id = self.new_id();
+        if let Some(Dlg::Service { saved, .. }) = &mut self.dlg {
+            saved.push(SavedCommand { id, label: String::new(), command: String::new() });
+        }
+        self.saved_refresh();
+    }
+
+    fn saved_remove(&mut self, i: usize) {
+        if let Some(Dlg::Service { saved, .. }) = &mut self.dlg {
+            if i < saved.len() {
+                saved.remove(i);
+            }
+        }
+        self.saved_refresh();
+    }
+
+    fn pick_toggle(&mut self, i: usize) {
+        let Some(Dlg::Group { rows, picked, .. }) = &mut self.dlg else { return };
+        let Some(Some(id)) = rows.get(i).cloned() else { return };
+        if let Some(pos) = picked.iter().position(|p| *p == id) {
+            picked.remove(pos);
+        } else {
+            picked.push(id);
+        }
+        let n = picked.len();
+        let checked: Vec<bool> = rows.iter().map(|r| r.as_ref().is_some_and(|id| picked.contains(id))).collect();
+        for (j, c) in checked.into_iter().enumerate() {
+            if let Some(mut r) = self.picks_model.row_data(j) {
+                if r.kind == 1 && r.checked != c {
+                    r.checked = c;
+                    self.picks_model.set_row_data(j, r);
+                }
+            }
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_d_count(format!("· {n} selected").into());
+        }
+    }
+
+    // ── clipboard / keys ──────────────────────────────────────────────────
+
+    fn copy(&mut self, id: &str) -> bool {
+        let sel = self.find_pane(id).and_then(|p| p.shared.term.lock().unwrap().selected_text());
+        let Some(t) = sel else { return false };
+        let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(t));
+        if let Some(p) = self.find_pane(id) {
+            p.shared.term.lock().unwrap().clear_selection();
+        }
+        self.redraw_pane(id);
+        true
+    }
+
+    fn paste(&mut self, id: &str) {
+        let clip = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+        if clip.is_empty() {
+            return;
+        }
+        self.ensure_for_pane(id);
+        let clip = clip.replace("\r\n", "\r").replace('\n', "\r");
+        let bracketed = self.find_pane(id).is_some_and(|p| p.shared.term.lock().unwrap().bracketed_paste());
+        let data = if bracketed { format!("\x1b[200~{clip}\x1b[201~") } else { clip };
+        self.write(id, data.as_bytes());
+    }
+
+    fn on_key(&mut self, text: &str, ctrl: bool, shift: bool, alt: bool) {
+        if std::env::var_os("DASHY_KEYS").is_some() {
+            eprintln!("key {:?} ctrl={ctrl} shift={shift} alt={alt}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
+        }
+        let is = |k: &str| text.eq_ignore_ascii_case(k);
+        if ctrl && shift && (text == "5" || text == "%") {
+            if let Some(sid) = self.selected_service_id() {
+                self.add_pane(&sid);
+            }
+            return;
+        }
+        let Some(id) = self.active_pane_id() else { return };
+
+        if ctrl && is("v") {
+            self.paste(&id);
+            return;
+        }
+        // Ctrl+C copies when something is selected, otherwise it's an interrupt.
+        if ctrl && (is("c") || text == "\u{3}") {
+            if self.copy(&id) {
+                return;
+            }
+            if let Some(p) = self.find_pane(&id) {
+                p.shared.term.lock().unwrap().begin_stop_window();
+            }
+        }
+        if ctrl && matches!(text, "+" | "=" | "-" | "_" | "0" | "\u{1f}") {
+            let delta = match text { "-" | "_" | "\u{1f}" => -1.0, "0" => 0.0, _ => 1.0 };
+            let size = self.find_pane(&id).and_then(|p| p.shared.term.lock().unwrap().zoom(delta));
+            if let (Some((c, r)), Some(pty)) = (size, self.pty_id_of(&id)) {
+                let _ = self.registry.resize(&pty, c as u16, r as u16);
+            }
+            self.redraw_pane(&id);
+            return;
+        }
+        let bytes = self
+            .find_pane(&id)
+            .and_then(|p| term::encode_key(text, ctrl, shift, alt, &p.shared.term.lock().unwrap()));
+        if let Some(bytes) = bytes {
+            self.ensure_for_pane(&id);
+            self.write(&id, &bytes);
+            if let Some(p) = self.find_pane(&id) {
+                p.shared.term.lock().unwrap().scroll_to_bottom();
+            }
+            self.redraw_pane(&id);
+        }
     }
 }
 
@@ -450,8 +1511,14 @@ fn main() {
     let registry = PtyRegistry::default();
     let rows = Rc::new(VecModel::<SidebarRow>::default());
     let panes_model = Rc::new(VecModel::<PaneView>::default());
+    let menu_model = Rc::new(VecModel::<MenuItem>::default());
+    let saved_model = Rc::new(VecModel::<SavedRow>::default());
+    let picks_model = Rc::new(VecModel::<PickRow>::default());
     app.set_rows(ModelRc::from(rows.clone()));
     app.set_panes(ModelRc::from(panes_model.clone()));
+    app.set_menu_items(ModelRc::from(menu_model.clone()));
+    app.set_d_saved(ModelRc::from(saved_model.clone()));
+    app.set_d_picks(ModelRc::from(picks_model.clone()));
 
     let path = config_path();
     let cfg = config::load(&path).unwrap_or_else(|e| {
@@ -460,98 +1527,164 @@ fn main() {
     });
     let mut model = Model {
         apps: vec![],
-        selected: None,
+        groups: vec![],
+        sel: Sel::None,
+        view: vec![],
+        group_focus: 0,
+        row_map: vec![],
+        dlg: None,
+        menu_acts: vec![],
         registry: registry.clone(),
         ui: app.as_weak(),
         rows,
         panes_model,
+        menu_model,
+        saved_model,
+        picks_model,
         next_id: 0,
         config_path: path,
     };
     for a in cfg.apps {
         let mut services = vec![];
         for s in a.services {
-            let pane = model.new_pane();
-            services.push(Service { cfg: s, panes: vec![pane], active: 0 });
+            services.push(model.make_service(s));
         }
-        model.apps.push(AppEntry { name: a.name, collapsed: a.collapsed, services });
+        model.apps.push(AppEntry { id: a.id, name: a.name, collapsed: a.collapsed, services });
     }
-    let _ = &model.config_path;
-    model.selected = model.apps.iter().flat_map(|a| a.services.first()).next().map(|s| s.cfg.id.clone());
+    for g in cfg.groups {
+        model.groups.push(GroupEntry { id: g.id, name: g.name, service_ids: g.service_ids, collapsed: g.collapsed });
+    }
+    if let Some(id) = model.apps.iter().flat_map(|a| a.services.first()).next().map(|s| s.cfg.id.clone()) {
+        model.sel = Sel::Service(id);
+    }
     model.sync_ui();
     MODEL.with(|m| *m.borrow_mut() = Some(model));
 
-    app.on_row_clicked(|i| {
-        with(|m| m.row_clicked(i as usize));
-    });
+    // Sidebar
+    app.on_row_clicked(|i| defer(move |m| m.row_clicked(i as usize)));
+    app.on_row_a(|i| defer(move |m| m.row_a(i as usize)));
+    app.on_row_b(|i| defer(move |m| m.row_b(i as usize)));
+    app.on_row_c(|i| defer(move |m| m.row_c(i as usize)));
+    app.on_row_d(|i| defer(move |m| m.row_d(i as usize)));
+    app.on_row_menu(|i, x, y| defer(move |m| m.row_menu(i as usize, x, y)));
+
+    // Header (single service)
     app.on_start(|| {
-        with(|m| {
-            if let Some(id) = m.active_pane_id() {
-                m.start_pane(&id, None);
+        defer(|m| {
+            if let Some(sid) = m.selected_service_id() {
+                m.start_service(&sid, None);
             }
-        });
+        })
     });
+    app.on_start_menu(|x, y| defer(move |m| m.start_menu(x, y)));
     app.on_stop(|| {
-        with(|m| {
-            if let Some(id) = m.active_pane_id() {
-                m.stop_pane(&id);
+        defer(|m| {
+            if let Some(sid) = m.selected_service_id() {
+                m.stop_service(&sid);
             }
-        });
+        })
     });
     app.on_restart(|| {
-        with(|m| {
-            let Some(id) = m.active_pane_id() else { return };
-            let busy = m.find_pane(&id).is_some_and(|p| p.shell_up && !p.shared.term.lock().unwrap().at_prompt());
-            if busy {
-                if let Some(p) = m.find_pane(&id) {
-                    p.restart_after_stop = true;
-                }
-                m.stop_pane(&id);
-            } else {
-                m.start_pane(&id, None);
+        defer(|m| {
+            if let Some(id) = m.active_pane_id() {
+                m.restart_pane(&id);
             }
-        });
+        })
     });
     app.on_split(|| {
-        with(|m| m.add_pane());
+        defer(|m| {
+            if let Some(sid) = m.selected_service_id() {
+                m.add_pane(&sid);
+            }
+        })
     });
+    app.on_close_pane(|| {
+        defer(|m| {
+            if let Some(sid) = m.selected_service_id() {
+                let idx = m.svc(&sid).map(|s| s.active).unwrap_or(0);
+                m.close_pane(&sid, idx);
+            }
+        })
+    });
+    // Header (group)
+    app.on_start_all(|| {
+        defer(|m| {
+            if let Sel::Group(g) = m.sel.clone() {
+                m.start_group(&g);
+            }
+        })
+    });
+    app.on_stop_all(|| {
+        defer(|m| {
+            if let Sel::Group(g) = m.sel.clone() {
+                m.stop_group(&g);
+            }
+        })
+    });
+
+    // Tiles / panes
+    app.on_tile_action(|i, a| {
+        defer(move |m| {
+            let Some(pid) = m.pane_id_at(i as usize) else { return };
+            let Some(sid) = m.svc_of_pane(&pid).map(|s| s.cfg.id.clone()) else { return };
+            match a {
+                0 => {
+                    if m.find_pane(&pid).is_some_and(|p| is_running(p.status)) {
+                        m.stop_pane(&pid);
+                    } else {
+                        m.start_pane(&pid, None);
+                    }
+                }
+                1 => m.restart_pane(&pid),
+                2 => m.select_service(&sid),
+                _ => {
+                    let idx = m.svc(&sid).and_then(|s| s.panes.iter().position(|p| p.id == pid)).unwrap_or(0);
+                    m.close_pane(&sid, idx);
+                }
+            }
+        })
+    });
+    app.on_pane_menu(|i, x, y| defer(move |m| m.pane_menu(i as usize, x, y)));
     // Deferred: sync_ui rebuilds the pane items, and doing that while the
     // TouchArea inside one of them is still handling its pointer event panics
     // ("Recursion detected").
     app.on_pane_activated(|i| {
-        slint::Timer::single_shot(Duration::ZERO, move || { with(|m| {
-            if let Some(svc) = m.selected_service() {
-                if (i as usize) < svc.panes.len() && svc.active != i as usize {
-                    svc.active = i as usize;
+        defer(move |m| match m.sel.clone() {
+            Sel::Service(sid) => {
+                if let Some(svc) = m.svc_mut(&sid) {
+                    if (i as usize) < svc.panes.len() && svc.active != i as usize {
+                        svc.active = i as usize;
+                        m.sync_ui();
+                    }
+                }
+            }
+            Sel::Group(_) => {
+                if m.group_focus != i as usize && (i as usize) < m.view.len() {
+                    m.group_focus = i as usize;
                     m.sync_ui();
                 }
             }
-        }); });
+            Sel::None => {}
+        })
     });
 
     let weak = app.as_weak();
     app.on_pane_resized({
         let weak = weak.clone();
         move |i, w, h| {
-            let scale = weak.upgrade().map(|a| a.window().scale_factor()).unwrap_or(1.0);
             // Deferred: Slint fires this from layout/`init` while sync_ui still
             // holds the model borrowed, so running inline would double-borrow.
-            slint::Timer::single_shot(Duration::ZERO, move || { with(|m| {
+            // The scale is read there too, not inside the layout callback.
+            let weak = weak.clone();
+            defer(move |m| {
+                let scale = weak.upgrade().map(|a| a.window().scale_factor()).unwrap_or(1.0);
                 let Some(id) = m.pane_id_at(i as usize) else { return };
-                let Some(pty) = m.pty_id_of(&id) else {
-                    // No shell yet: still fit the grid so the first spawn has the right size.
-                    if let Some(p) = m.find_pane(&id) {
-                        p.shared.term.lock().unwrap().resize(w * scale, h * scale, scale);
-                    }
-                    m.redraw_pane(&id);
-                    return;
-                };
                 let size = m.find_pane(&id).and_then(|p| p.shared.term.lock().unwrap().resize(w * scale, h * scale, scale));
-                if let Some((c, r)) = size {
+                if let (Some((c, r)), Some(pty)) = (size, m.pty_id_of(&id)) {
                     let _ = m.registry.resize(&pty, c as u16, r as u16);
                 }
                 m.redraw_pane(&id);
-            }); });
+            });
         }
     });
     app.on_pane_scrolled(|i, dy| {
@@ -580,6 +1713,34 @@ fn main() {
         with(|m| m.on_key(&text, ctrl, shift, alt));
     });
 
+    // Menus and dialogs
+    app.on_menu_picked(|i| defer(move |m| m.menu_picked(i as usize)));
+    app.on_menu_closed(|| defer(|m| m.close_menu()));
+    app.on_dialog_submit(|| defer(|m| m.dialog_submit()));
+    app.on_dialog_cancel(|| defer(|m| m.close_dialog()));
+    app.on_dialog_browse({
+        let weak = weak.clone();
+        move || {
+            // The native dialog pumps messages, so it must not run inside `with`.
+            let start = weak.upgrade().map(|a| a.get_d_cwd().to_string()).unwrap_or_default();
+            let mut dlg = rfd::FileDialog::new().set_title("Working directory");
+            if std::path::Path::new(&start).is_dir() {
+                dlg = dlg.set_directory(&start);
+            }
+            if let Some(dir) = dlg.pick_folder() {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_d_cwd(dir.to_string_lossy().to_string().into());
+                }
+            }
+        }
+    });
+    app.on_saved_add(|| defer(|m| m.saved_add()));
+    app.on_saved_remove(|i| defer(move |m| m.saved_remove(i as usize)));
+    app.on_saved_edited(|i, which, t| {
+        with(|m| m.saved_edited(i as usize, which, t.to_string()));
+    });
+    app.on_pick_toggle(|i| defer(move |m| m.pick_toggle(i as usize)));
+
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(120), || {
         with(|m| m.tick());
@@ -589,67 +1750,32 @@ fn main() {
     registry.kill_all();
 }
 
-impl Model {
-    fn on_key(&mut self, text: &str, ctrl: bool, shift: bool, alt: bool) {
-        if std::env::var_os("DASHY_KEYS").is_some() {
-            eprintln!("key {:?} ctrl={ctrl} shift={shift} alt={alt}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
-        }
-        let Some(id) = self.active_pane_id() else { return };
-        let is = |k: &str| text.eq_ignore_ascii_case(k);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        // The first keystroke opens the shell (same as the Tauri build).
-        let ensure = |m: &mut Model| {
-            let cfg = m.selected_service().map(|s| s.cfg.clone());
-            if let Some(cfg) = cfg {
-                m.ensure_shell(&id, cfg.cwd, cfg.env);
-            }
+    #[test]
+    fn splits_and_quotes_commands() {
+        assert_eq!(split_command("npm run dev"), vec!["npm", "run", "dev"]);
+        assert_eq!(split_command(r#"node "my app.js" --x"#), vec!["node", "my app.js", "--x"]);
+        assert_eq!(split_command("  a   b "), vec!["a", "b"]);
+        let svc = PersistedService {
+            id: "i".into(),
+            name: "n".into(),
+            command: "node".into(),
+            args: vec!["my app.js".into(), "--x".into()],
+            cwd: "c".into(),
+            env: HashMap::new(),
+            saved_commands: vec![],
         };
+        assert_eq!(split_command(&command_line(&svc)), vec!["node", "my app.js", "--x"]);
+    }
 
-        if ctrl && is("v") {
-            let clip = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
-            if !clip.is_empty() {
-                ensure(self);
-                let clip = clip.replace("\r\n", "\r").replace('\n', "\r");
-                let bracketed = self.find_pane(&id).is_some_and(|p| p.shared.term.lock().unwrap().bracketed_paste());
-                let data = if bracketed { format!("\x1b[200~{clip}\x1b[201~") } else { clip };
-                self.write(&id, data.as_bytes());
-            }
-            return;
-        }
-        // Ctrl+C copies when something is selected, otherwise it's an interrupt.
-        if ctrl && (is("c") || text == "\u{3}") {
-            let sel = self.find_pane(&id).and_then(|p| p.shared.term.lock().unwrap().selected_text());
-            if let Some(t) = sel {
-                let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(t));
-                if let Some(p) = self.find_pane(&id) {
-                    p.shared.term.lock().unwrap().clear_selection();
-                }
-                self.redraw_pane(&id);
-                return;
-            }
-            if let Some(p) = self.find_pane(&id) {
-                p.shared.term.lock().unwrap().begin_stop_window();
-            }
-        }
-        if ctrl && matches!(text, "+" | "=" | "-" | "_" | "0" | "\u{1f}") {
-            let delta = match text { "-" | "_" | "\u{1f}" => -1.0, "0" => 0.0, _ => 1.0 };
-            let size = self.find_pane(&id).and_then(|p| p.shared.term.lock().unwrap().zoom(delta));
-            if let (Some((c, r)), Some(pty)) = (size, self.pty_id_of(&id)) {
-                let _ = self.registry.resize(&pty, c as u16, r as u16);
-            }
-            self.redraw_pane(&id);
-            return;
-        }
-        let bytes = self
-            .find_pane(&id)
-            .and_then(|p| term::encode_key(text, ctrl, shift, alt, &p.shared.term.lock().unwrap()));
-        if let Some(bytes) = bytes {
-            ensure(self);
-            self.write(&id, &bytes);
-            if let Some(p) = self.find_pane(&id) {
-                p.shared.term.lock().unwrap().scroll_to_bottom();
-            }
-            self.redraw_pane(&id);
-        }
+    #[test]
+    fn status_priority() {
+        use Status::*;
+        assert_eq!(agg([Stopped, Crashed, Running].into_iter()), Running);
+        assert_eq!(agg([Stopped, Crashed].into_iter()), Crashed);
+        assert_eq!(agg([].into_iter()), Stopped);
     }
 }

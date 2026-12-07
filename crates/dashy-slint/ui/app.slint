@@ -31,8 +31,11 @@ export global Theme {
     }
 }
 
-export struct SidebarRow { kind: int, text: string, status: int, selected: bool, collapsed: bool, badge: string }
-export struct PaneView { title: string, status: int, active: bool, frame: image }
+export struct SidebarRow { kind: int, text: string, detail: string, status: int, selected: bool, collapsed: bool, can-a: bool, can-b: bool, running: bool }
+export struct PaneView { title: string, sub: string, status: int, active: bool, running: bool, frame: image }
+export struct MenuItem { text: string, hint: string, danger: bool }
+export struct SavedRow { label: string, command: string }
+export struct PickRow { kind: int, text: string, detail: string, checked: bool }
 
 component Btn inherits Rectangle {
     in property <string> label;
@@ -50,53 +53,194 @@ component Btn inherits Rectangle {
         padding-right: 12px;
         alignment: center;
         spacing: 7px;
-        Image {
+        if root.icon.width > 0: Image {
             source: root.icon;
             colorize: root.fg;
             width: 13px;
             height: 13px;
             y: (parent.height - self.height) / 2;
         }
-        Text { text: root.label; color: root.fg; font-size: 12px; vertical-alignment: center; }
+        if root.label != "": Text { text: root.label; color: root.fg; font-size: 12px; vertical-alignment: center; }
     }
     ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
+component IconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <color> fg: Theme.text-dim;
+    in property <bool> enabled: true;
+    out property <bool> has-hover: ta.has-hover;
+    callback clicked;
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    background: ta.has-hover && enabled ? Theme.surface-hover : transparent;
+    opacity: enabled ? 1.0 : 0.3;
+    Image {
+        source: root.icon;
+        colorize: root.fg;
+        width: 12px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+    ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+component Field inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    callback accepted();
+    callback edited(string);
+    callback tab();
+    public function focus-input() { ti.focus(); }
+    height: 32px;
+    background: Theme.bg;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.accent : Theme.hairline;
+    clip: true;
+    ti := TextInput {
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - 20px;
+        height: 18px;
+        text <=> root.text;
+        color: Theme.text;
+        font-size: 13px;
+        single-line: true;
+        accepted => { root.accepted(); }
+        edited => { root.edited(self.text); }
+        key-pressed(e) => {
+            if (e.text == Key.Tab) { root.tab(); return accept; }
+            reject
+        }
+    }
+    Text {
+        visible: root.text == "";
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+        text: root.placeholder;
+        color: Theme.text-faint;
+        font-size: 13px;
+    }
+}
+
+component Label inherits Text {
+    color: Theme.text-dim;
+    font-size: 11px;
+}
+
+component Card inherits Rectangle {
+    in property <string> title;
+    background: Theme.surface;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+        Text { text: root.title; color: Theme.text; font-size: 15px; font-weight: 600; height: 24px; }
+        @children
+    }
+}
+
+component DlgButtons inherits HorizontalLayout {
+    in property <string> submit: "Save";
+    in property <bool> danger;
+    callback cancel();
+    callback ok();
+    alignment: end;
+    spacing: 8px;
+    Btn { label: "Cancel"; clicked => { root.cancel(); } }
+    Btn { label: root.submit; fill: root.danger ? Theme.danger : Theme.accent; fg: #ffffff; clicked => { root.ok(); } }
+}
+
 component SideRow inherits Rectangle {
     in property <SidebarRow> data;
-    callback clicked;
-    height: data.kind == 0 ? 28px : 30px;
+    callback clicked();
+    callback a();
+    callback b();
+    callback c();
+    callback d();
+    callback menu(length, length);
+    property <int> k: data.kind;
+    property <bool> hov: ta.has-hover || ba.has-hover || bb.has-hover || bc.has-hover || bd.has-hover;
+    property <bool> show-a: (k == 1 || k == 2 || k == 5) || ((k == 0 || k == 4) && hov);
+    property <bool> show-b: (k == 0 || k == 4 || k == 1 || k == 2) && hov;
+    property <bool> show-c: k == 3 || (k == 0 && hov);
+    property <bool> show-d: (k == 0 || k == 1 || k == 2 || k == 4 || k == 5) && hov;
+    height: (k == 0 || k == 3) ? 28px : (k == 6 ? 24px : 30px);
     border-radius: 6px;
-    background: data.selected ? Theme.surface-active : (ta.has-hover ? Theme.surface : transparent);
-    HorizontalLayout {
-        padding-left: data.kind == 0 ? 6px : 22px;
-        padding-right: 8px;
-        spacing: 9px;
-        if data.kind == 0: Text {
-            text: data.collapsed ? "›" : "⌄";
-            color: Theme.text-faint;
-            font-size: 12px;
-            vertical-alignment: center;
+    background: data.selected ? Theme.surface-active : ((hov && k != 3 && k != 6) ? Theme.surface : transparent);
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
+                root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
         }
-        if data.kind == 1: Rectangle {
-            width: 7px;
-            height: 7px;
+    }
+    HorizontalLayout {
+        padding-left: k == 2 ? 36px : (k == 1 ? 22px : (k == 5 ? 26px : 6px));
+        padding-right: 4px;
+        spacing: 7px;
+        if k == 0 || k == 4: Image {
+            source: data.collapsed ? @image-url("../assets/icons/caret-right.svg") : @image-url("../assets/icons/caret-down.svg");
+            colorize: Theme.text-faint;
+            width: 10px;
+            height: 10px;
+            y: (parent.height - self.height) / 2;
+        }
+        if k == 1 || k == 2 || k == 4 || k == 5: Rectangle {
+            width: k == 1 || k == 4 ? 7px : 6px;
+            height: self.width;
             y: (parent.height - self.height) / 2;
             border-radius: 4px;
             background: Theme.status-color(data.status);
         }
         Text {
             text: data.text;
-            color: data.kind == 0 ? Theme.text : (data.selected ? Theme.text : Theme.text-dim);
-            font-size: data.kind == 0 ? 12.5px : 13px;
-            font-weight: data.kind == 0 ? 600 : 400;
+            color: (k == 0 || k == 3 || k == 6) ? Theme.text-faint : (data.selected ? Theme.text : Theme.text-dim);
+            font-size: (k == 0 || k == 3 || k == 6) ? 11px : 13px;
+            font-weight: (k == 0 || k == 3 || k == 4) ? 600 : 400;
+            letter-spacing: (k == 0 || k == 3) ? 0.8px : 0px;
+            font-italic: k == 6;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
         }
-        Text { text: data.badge; color: Theme.text-faint; font-size: 10.5px; vertical-alignment: center; }
+        Text { text: data.detail; color: Theme.text-faint; font-size: 10.5px; vertical-alignment: center; }
+        ba := IconBtn {
+            visible: root.show-a;
+            width: root.show-a ? 22px : 0px;
+            enabled: (k == 0 || k == 4) ? data.can-a : (data.status != 1 && data.status != 3);
+            icon: ((k == 1 || k == 2 || k == 5) && data.running) ? @image-url("../assets/icons/stop.svg") : @image-url("../assets/icons/play.svg");
+            fg: ((k == 1 || k == 2 || k == 5) && data.running) ? Theme.danger : Theme.text-dim;
+            clicked => { root.a(); }
+        }
+        bb := IconBtn {
+            visible: root.show-b;
+            width: root.show-b ? 22px : 0px;
+            enabled: (k == 0 || k == 4) ? data.can-b : true;
+            icon: (k == 0 || k == 4) ? @image-url("../assets/icons/stop.svg") : (k == 1 ? @image-url("../assets/icons/split.svg") : @image-url("../assets/icons/restart.svg"));
+            clicked => { root.b(); }
+        }
+        bc := IconBtn {
+            visible: root.show-c;
+            width: root.show-c ? 22px : 0px;
+            icon: @image-url("../assets/icons/plus.svg");
+            clicked => { root.c(); }
+        }
+        bd := IconBtn {
+            visible: root.show-d;
+            width: root.show-d ? 22px : 0px;
+            icon: (k == 2 || k == 5) ? @image-url("../assets/icons/close.svg") : @image-url("../assets/icons/more.svg");
+            clicked => {
+                if (k == 2 || k == 5) { root.d(); } else { root.menu(bd.absolute-position.x, bd.absolute-position.y + bd.height); }
+            }
+        }
     }
-    ta := TouchArea { clicked => { root.clicked(); } }
 }
 
 export component App inherits Window {
@@ -111,28 +255,85 @@ export component App inherits Window {
     in property <[SidebarRow]> rows;
     in property <[PaneView]> panes;
     in property <string> svc-name;
-    in property <string> svc-path;
-    in property <string> svc-app;
+    in property <string> svc-info;
+    in property <string> svc-extra;
     in property <int> svc-status;
-    in property <bool> has-service;
+    in property <bool> has-view;
+    in property <bool> is-group;
+    in property <bool> has-saved;
+    in property <bool> can-start-all;
+    in property <bool> can-stop-all;
+    in property <bool> tile-header;
+    in property <int> view-cols: 1;
     in property <float> scale: 1;
 
+    in property <bool> menu-open;
+    in property <length> menu-x;
+    in property <length> menu-y;
+    in property <[MenuItem]> menu-items;
+
+    in property <int> dialog-kind;
+    in property <string> d-title;
+    in property <string> d-submit;
+    in property <string> d-error;
+    in property <string> d-text;
+    in property <string> d-count;
+    in property <[SavedRow]> d-saved;
+    in property <[PickRow]> d-picks;
+    in-out property <string> d-name;
+    in-out property <string> d-command;
+    in-out property <string> d-cwd;
+
     callback row-clicked(int);
+    callback row-a(int);
+    callback row-b(int);
+    callback row-c(int);
+    callback row-d(int);
+    callback row-menu(int, length, length);
     callback start();
-    callback stop();
+    callback start-menu(length, length);
     callback restart();
+    callback stop();
     callback split();
+    callback close-pane();
+    callback start-all();
+    callback stop-all();
+    callback tile-action(int, int);
+    callback pane-menu(int, length, length);
+    callback menu-picked(int);
+    callback menu-closed();
+    callback dialog-submit();
+    callback dialog-cancel();
+    callback dialog-browse();
+    callback saved-add();
+    callback saved-remove(int);
+    callback saved-edited(int, int, string);
+    callback pick-toggle(int);
     callback pane-activated(int);
     callback key(string, bool, bool, bool);
     callback pane-resized(int, length, length);
     callback pane-scrolled(int, float);
     callback pane-pointer(int, int, length, length);
 
+    public function focus-main() { fs.focus(); }
+    changed dialog-kind => {
+        if (root.dialog-kind == 1) { app-name.focus-input(); }
+        if (root.dialog-kind == 2) { svc-name-f.focus-input(); }
+        if (root.dialog-kind == 3) { grp-name.focus-input(); }
+    }
+
     fs := FocusScope {
         init => { self.focus(); }
         key-pressed(e) => {
-            root.key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
-            accept
+            if (root.dialog-kind != 0) {
+                if (e.text == Key.Escape) { root.dialog-cancel(); accept } else { reject }
+            } else if (root.menu-open) {
+                if (e.text == Key.Escape) { root.menu-closed(); }
+                accept
+            } else {
+                root.key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
+                accept
+            }
         }
         HorizontalLayout {
             // ── Sidebar ────────────────────────────────────────────────
@@ -141,16 +342,8 @@ export component App inherits Window {
                 background: Theme.bg;
                 VerticalLayout {
                     padding: 10px;
+                    padding-top: 12px;
                     spacing: 6px;
-                    Text {
-                        text: "WORKSPACE";
-                        color: Theme.text-faint;
-                        font-size: 10px;
-                        font-weight: 600;
-                        letter-spacing: 1.2px;
-                        height: 24px;
-                        vertical-alignment: center;
-                    }
                     Flickable {
                         VerticalLayout {
                             alignment: LayoutAlignment.start;
@@ -158,6 +351,11 @@ export component App inherits Window {
                             for r[i] in root.rows: SideRow {
                                 data: r;
                                 clicked => { root.row-clicked(i); }
+                                a => { root.row-a(i); }
+                                b => { root.row-b(i); }
+                                c => { root.row-c(i); }
+                                d => { root.row-d(i); }
+                                menu(x, y) => { root.row-menu(i, x, y); }
                             }
                         }
                     }
@@ -165,77 +363,126 @@ export component App inherits Window {
             }
             // ── Main ───────────────────────────────────────────────────
             VerticalLayout {
+                padding-top: 12px;
                 padding-right: 10px;
                 padding-bottom: 10px;
                 spacing: 10px;
-                Rectangle { height: root.has-service ? 44px : 0px; if root.has-service: HorizontalLayout {
-                    spacing: 10px;
-                    HorizontalLayout {
-                        spacing: 10px;
-                        horizontal-stretch: 1;
-                        Rectangle {
-                            width: 9px;
-                            height: 9px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 5px;
-                            background: Theme.status-color(root.svc-status);
-                        }
-                        Text { text: root.svc-name; color: Theme.text; font-size: 16px; font-weight: 600; vertical-alignment: center; }
-                        Text { text: Theme.status-text(root.svc-status); color: Theme.status-color(root.svc-status); font-size: 11px; vertical-alignment: center; }
-                        Text {
-                            text: root.svc-app + "  ·  " + root.svc-path;
-                            color: Theme.text-faint;
-                            font-size: 11px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: end;
-                        Btn { label: "Start"; icon: @image-url("../assets/icons/play.svg"); fill: Theme.accent; fg: #ffffff; clicked => { root.start(); } }
-                        Btn { label: "Restart"; icon: @image-url("../assets/icons/restart.svg"); clicked => { root.restart(); } }
-                        Btn { label: "Stop"; icon: @image-url("../assets/icons/stop.svg"); fill: Theme.danger-bg; fg: Theme.danger; clicked => { root.stop(); } }
-                        Btn { label: "Split"; icon: @image-url("../assets/icons/split.svg"); clicked => { root.split(); } }
-                    }
-                } }
                 Rectangle {
+                    height: root.has-view ? 44px : 0px;
+                    if root.has-view: HorizontalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            horizontal-stretch: 1;
+                            Rectangle {
+                                width: 9px;
+                                height: 9px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: Theme.status-color(root.svc-status);
+                            }
+                            Text { text: root.svc-name; color: Theme.text; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                            Text { text: Theme.status-text(root.svc-status); color: Theme.status-color(root.svc-status); font-size: 11px; vertical-alignment: center; }
+                            Text { text: root.svc-extra; color: Theme.text-dim; font-size: 11px; vertical-alignment: center; }
+                            Text {
+                                text: root.svc-info;
+                                color: Theme.text-faint;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        if !root.is-group: HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            HorizontalLayout {
+                                spacing: 2px;
+                                Btn { label: root.svc-status == 1 ? "Starting…" : "Start"; icon: @image-url("../assets/icons/play.svg"); fill: Theme.accent; fg: #ffffff; enabled: root.svc-status != 1 && root.svc-status != 3; clicked => { root.start(); } }
+                                if root.has-saved: caret := Btn { icon: @image-url("../assets/icons/caret-down.svg"); fill: Theme.accent; fg: #ffffff; clicked => { root.start-menu(caret.absolute-position.x, caret.absolute-position.y + caret.height); } }
+                            }
+                            Btn { label: "Restart"; icon: @image-url("../assets/icons/restart.svg"); clicked => { root.restart(); } }
+                            Btn { label: root.svc-status == 3 ? "Stopping…" : "Stop"; icon: @image-url("../assets/icons/stop.svg"); fill: Theme.danger-bg; fg: Theme.danger; enabled: root.svc-status != 0 && root.svc-status != 3; clicked => { root.stop(); } }
+                            Btn { label: "Split"; icon: @image-url("../assets/icons/split.svg"); clicked => { root.split(); } }
+                            Btn { icon: @image-url("../assets/icons/close.svg"); clicked => { root.close-pane(); } }
+                        }
+                        if root.is-group: HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            Btn { label: "Start all"; icon: @image-url("../assets/icons/play.svg"); fill: Theme.accent; fg: #ffffff; enabled: root.can-start-all; clicked => { root.start-all(); } }
+                            Btn { label: "Stop all"; icon: @image-url("../assets/icons/stop.svg"); fill: Theme.danger-bg; fg: Theme.danger; enabled: root.can-stop-all; clicked => { root.stop-all(); } }
+                        }
+                    }
+                }
+                area := Rectangle {
                     vertical-stretch: 1;
+                    property <int> cols: max(1, root.view-cols);
+                    property <int> rws: max(1, Math.ceil(root.panes.length / self.cols));
+                    property <length> gap: 8px;
+                    property <length> tw: (self.width - (self.cols - 1) * self.gap) / self.cols;
+                    property <length> th: (self.height - (self.rws - 1) * self.gap) / self.rws;
                     Text {
-                        visible: !root.has-service;
-                        text: "Select a service";
+                        visible: !root.has-view;
+                        text: "Select a service from the sidebar";
                         color: Theme.text-faint;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
-                    if root.has-service: HorizontalLayout {
-                    spacing: 8px;
+                    Text {
+                        visible: root.has-view && root.panes.length == 0;
+                        text: "This group is empty — edit it to add services";
+                        color: Theme.text-faint;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                     for p[i] in root.panes: Rectangle {
+                        x: Math.mod(i, area.cols) * (area.tw + area.gap);
+                        y: Math.floor(i / area.cols) * (area.th + area.gap);
+                        width: area.tw;
+                        height: area.th;
                         background: Theme.term-bg;
                         border-radius: 8px;
                         border-width: 1px;
-                        border-color: p.active ? Theme.accent : Theme.hairline;
+                        border-color: (p.active && root.tile-header) ? Theme.accent : Theme.hairline;
                         clip: true;
                         VerticalLayout {
-                            HorizontalLayout {
-                                height: 28px;
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                spacing: 7px;
-                                Rectangle {
-                                    width: 6px;
-                                    height: 6px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 3px;
-                                    background: Theme.status-color(p.status);
-                                }
-                                Text {
-                                    text: p.title;
-                                    color: p.active ? Theme.text : Theme.text-faint;
-                                    font-size: 11px;
-                                    font-weight: p.active ? 600 : 400;
-                                    vertical-alignment: center;
+                            if root.tile-header: Rectangle {
+                                height: 30px;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 4px;
+                                    spacing: 7px;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 3px;
+                                        background: Theme.status-color(p.status);
+                                    }
+                                    Text {
+                                        text: p.title;
+                                        color: p.active ? Theme.text : Theme.text-dim;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: p.sub;
+                                        color: Theme.text-faint;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    IconBtn {
+                                        enabled: p.status != 1 && p.status != 3;
+                                        icon: p.running ? @image-url("../assets/icons/stop.svg") : @image-url("../assets/icons/play.svg");
+                                        fg: p.running ? Theme.danger : Theme.text-dim;
+                                        clicked => { root.tile-action(i, 0); }
+                                    }
+                                    IconBtn { icon: @image-url("../assets/icons/restart.svg"); clicked => { root.tile-action(i, 1); } }
+                                    if root.is-group: IconBtn { icon: @image-url("../assets/icons/expand.svg"); clicked => { root.tile-action(i, 2); } }
+                                    if !root.is-group: IconBtn { icon: @image-url("../assets/icons/close.svg"); clicked => { root.tile-action(i, 3); } }
                                 }
                             }
                             Rectangle {
@@ -259,7 +506,11 @@ export component App inherits Window {
                                 TouchArea {
                                     mouse-cursor: text;
                                     pointer-event(e) => {
-                                        if (e.kind == PointerEventKind.down) {
+                                        if (e.button == PointerEventButton.right) {
+                                            if (e.kind == PointerEventKind.up) {
+                                                root.pane-menu(i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                            }
+                                        } else if (e.kind == PointerEventKind.down) {
                                             fs.focus();
                                             root.pane-activated(i);
                                             root.pane-pointer(i, 0, self.mouse-x, self.mouse-y);
@@ -277,8 +528,176 @@ export component App inherits Window {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // ── Context / dropdown menu ──────────────────────────────────
+        Rectangle {
+            visible: root.menu-open;
+            width: root.width;
+            height: root.height;
+            TouchArea {
+                pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.menu-closed(); } }
+            }
+            Rectangle {
+                x: Math.min(root.menu-x, root.width - self.width - 8px);
+                y: Math.min(root.menu-y, root.height - self.height - 8px);
+                width: 230px;
+                height: root.menu-items.length * 30px + 8px;
+                background: Theme.surface-hover;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                VerticalLayout {
+                    padding: 4px;
+                    for it[i] in root.menu-items: Rectangle {
+                        height: 30px;
+                        border-radius: 5px;
+                        background: mta.has-hover ? Theme.surface-active : transparent;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            Text { text: it.text; color: it.danger ? Theme.danger : Theme.text; font-size: 12.5px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                            Text { text: it.hint; color: Theme.text-faint; font-size: 10.5px; vertical-alignment: center; overflow: elide; max-width: 110px; }
+                        }
+                        mta := TouchArea { clicked => { root.menu-picked(i); } }
                     }
                 }
+            }
+        }
+
+        // ── Dialogs ──────────────────────────────────────────────────
+        Rectangle {
+            visible: root.dialog-kind != 0;
+            width: root.width;
+            height: root.height;
+            background: #000000a6;
+            TouchArea { }
+
+            // App
+            Card {
+                visible: root.dialog-kind == 1;
+                width: 420px;
+                height: 190px;
+                x: (root.width - self.width) / 2;
+                y: (root.height - self.height) / 2;
+                title: root.d-title;
+                Label { text: "Name"; }
+                app-name := Field { text <=> root.d-name; placeholder: "e.g. Safeguard"; accepted => { root.dialog-submit(); } }
+                Text { text: root.d-error; color: Theme.danger; font-size: 11px; height: 14px; }
+                DlgButtons { submit: root.d-submit; cancel => { root.dialog-cancel(); } ok => { root.dialog-submit(); } }
+            }
+
+            // Service
+            Card {
+                visible: root.dialog-kind == 2;
+                width: 580px;
+                height: min(root.height - 40px, 470px);
+                x: (root.width - self.width) / 2;
+                y: (root.height - self.height) / 2;
+                title: root.d-title;
+                Label { text: "Name"; }
+                svc-name-f := Field { text <=> root.d-name; placeholder: "api"; tab => { svc-cmd-f.focus-input(); } accepted => { root.dialog-submit(); } }
+                Label { text: "Command"; }
+                svc-cmd-f := Field { text <=> root.d-command; placeholder: "npm run dev"; tab => { svc-cwd-f.focus-input(); } accepted => { root.dialog-submit(); } }
+                Label { text: "Working directory"; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    svc-cwd-f := Field { tab => { svc-name-f.focus-input(); } text <=> root.d-cwd; placeholder: "C:\\path\\to\\project"; accepted => { root.dialog-submit(); } }
+                    Btn { label: "Browse…"; clicked => { root.dialog-browse(); } }
+                }
+                HorizontalLayout {
+                    height: 30px;
+                    Label { text: "Saved commands"; vertical-alignment: center; horizontal-stretch: 1; }
+                    Btn { label: "Add"; icon: @image-url("../assets/icons/plus.svg"); clicked => { root.saved-add(); } }
+                }
+                Text {
+                    visible: root.d-saved.length == 0;
+                    text: "Extra command lines to run in this service (migrations, builds…). They show up in the Start dropdown.";
+                    color: Theme.text-faint;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                Flickable {
+                    height: min(140px, root.d-saved.length * 38px);
+                    VerticalLayout {
+                        spacing: 6px;
+                        for s[i] in root.d-saved: HorizontalLayout {
+                            height: 32px;
+                            spacing: 6px;
+                            Field { width: 150px; text: s.label; placeholder: "migrate"; edited(t) => { root.saved-edited(i, 0, t); } }
+                            Field { text: s.command; placeholder: "npm run migrate -- --env=dev"; edited(t) => { root.saved-edited(i, 1, t); } }
+                            IconBtn { icon: @image-url("../assets/icons/trash.svg"); fg: Theme.danger; y: 5px; clicked => { root.saved-remove(i); } }
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                Text { text: root.d-error; color: Theme.danger; font-size: 11px; height: 14px; }
+                DlgButtons { submit: root.d-submit; cancel => { root.dialog-cancel(); } ok => { root.dialog-submit(); } }
+            }
+
+            // Group
+            Card {
+                visible: root.dialog-kind == 3;
+                width: 520px;
+                height: min(root.height - 40px, 480px);
+                x: (root.width - self.width) / 2;
+                y: (root.height - self.height) / 2;
+                title: root.d-title;
+                Label { text: "Name"; }
+                grp-name := Field { text <=> root.d-name; placeholder: "e.g. Backend stack"; accepted => { root.dialog-submit(); } }
+                Label { text: "Services " + root.d-count; }
+                Flickable {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: LayoutAlignment.start;
+                        spacing: 2px;
+                        for r[i] in root.d-picks: Rectangle {
+                            height: r.kind == 0 ? 26px : 28px;
+                            border-radius: 5px;
+                            background: (r.kind == 1 && pta.has-hover) ? Theme.surface-hover : transparent;
+                            HorizontalLayout {
+                                padding-left: r.kind == 0 ? 2px : 8px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                if r.kind == 1: Rectangle {
+                                    width: 14px;
+                                    height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 3px;
+                                    border-width: 1px;
+                                    border-color: r.checked ? Theme.accent : Theme.text-faint;
+                                    background: r.checked ? Theme.accent : transparent;
+                                }
+                                Text {
+                                    text: r.text;
+                                    color: r.kind == 0 ? Theme.text-faint : Theme.text;
+                                    font-size: r.kind == 0 ? 10.5px : 12.5px;
+                                    font-weight: r.kind == 0 ? 600 : 400;
+                                    vertical-alignment: center;
+                                }
+                                Text { text: r.detail; color: Theme.text-faint; font-size: 10.5px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; horizontal-alignment: right; }
+                            }
+                            pta := TouchArea { enabled: r.kind == 1; clicked => { root.pick-toggle(i); } }
+                        }
+                    }
+                }
+                Text { text: root.d-error; color: Theme.danger; font-size: 11px; height: 14px; }
+                DlgButtons { submit: root.d-submit; cancel => { root.dialog-cancel(); } ok => { root.dialog-submit(); } }
+            }
+
+            // Confirm
+            Card {
+                visible: root.dialog-kind == 4;
+                width: 420px;
+                height: 180px;
+                x: (root.width - self.width) / 2;
+                y: (root.height - self.height) / 2;
+                title: root.d-title;
+                Text { text: root.d-text; color: Theme.text-dim; font-size: 12.5px; wrap: word-wrap; vertical-stretch: 1; }
+                DlgButtons { submit: "Delete"; danger: true; cancel => { root.dialog-cancel(); } ok => { root.dialog-submit(); } }
             }
         }
     }

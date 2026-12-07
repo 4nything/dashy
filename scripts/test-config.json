@@ -1,0 +1,11 @@
+{
+  "apps": [
+    { "id": "ta", "name": "Test App", "collapsed": false, "services": [
+      { "id": "s1", "name": "pinger", "command": "ping", "args": ["-n", "60", "127.0.0.1"], "cwd": "C:\\", "env": {}, "savedCommands": [{ "id": "c1", "label": "short", "command": "ping -n 3 127.0.0.1" }] },
+      { "id": "s2", "name": "echoer", "command": "cmd", "args": ["/c", "echo hello"], "cwd": "C:\\", "env": {} },
+      { "id": "s3", "name": "third", "command": "ping", "args": ["-n", "60", "127.0.0.1"], "cwd": "C:\\", "env": {} }
+    ] },
+    { "id": "tb", "name": "Empty App", "collapsed": false, "services": [] }
+  ],
+  "groups": [ { "id": "g1", "name": "Pair", "serviceIds": ["s1", "s3"], "collapsed": false } ]
+}
