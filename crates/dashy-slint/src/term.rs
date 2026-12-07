@@ -207,6 +207,11 @@ impl TermState {
         if (scale - self.scale).abs() > f32::EPSILON {
             self.measure(scale);
         }
+        // A transient 0/negative size (tile being rebuilt) must not shrink the
+        // grid to 2x1 nor become the area that zoom later re-applies.
+        if w < self.cell_w * 4.0 || h < self.cell_h * 2.0 {
+            return None;
+        }
         self.area = (w, h);
         let cols = ((w / self.cell_w) as usize).max(2);
         let rows = ((h / self.cell_h) as usize).max(1);
@@ -498,6 +503,18 @@ mod render_tests {
         assert!(t.cols() > c0 && t.rows() > r0);
         let buf = t.render(1.0);
         assert!(ink(&buf, 0, 0, t.cell_w as usize * 7, t.cell_h as usize) > 10);
+    }
+
+    #[test]
+    fn transient_tiny_size_is_ignored_and_zoom_keeps_grid() {
+        let mut t = TermState::new(PtyRegistry::default());
+        t.resize(900.0, 500.0, 1.0);
+        let (c0, r0) = (t.cols(), t.rows());
+        assert!(t.resize(-20.0, -20.0, 1.0).is_none());
+        assert!(t.resize(0.0, 0.0, 1.0).is_none());
+        assert_eq!((t.cols(), t.rows()), (c0, r0));
+        t.zoom(-1.0);
+        assert!(t.cols() >= c0 && t.rows() >= r0);
     }
 
     #[test]
