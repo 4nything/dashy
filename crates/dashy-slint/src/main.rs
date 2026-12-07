@@ -2,6 +2,8 @@
 //! per service, group views. Single UI thread owns the `Model`; PTY reader
 //! threads only touch a pane's `Arc<Mutex<TermState>>` and ping the UI to redraw.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod fonts;
 mod platform;
 mod prefs;
