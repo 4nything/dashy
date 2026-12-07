@@ -55,7 +55,13 @@ struct Listener {
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         if let Event::PtyWrite(s) = event {
-            let _ = self.registry.write(&self.id.lock().unwrap(), s.as_bytes());
+            // Never write on the reader thread: it holds the term lock, and a
+            // blocked PTY write (ConPTY waiting for us to drain its output)
+            // would freeze the UI thread on that same lock.
+            let (reg, id) = (self.registry.clone(), self.id.lock().unwrap().clone());
+            std::thread::spawn(move || {
+                let _ = reg.write(&id, s.as_bytes());
+            });
         }
     }
 }
@@ -154,8 +160,10 @@ impl TermState {
         if self.stop_deadline.is_some_and(|d| d > Instant::now()) {
             if let Some(yes) = batch_prompt_answer(&self.cursor_line()) {
                 self.stop_deadline = None;
-                let id = self.pty_id.lock().unwrap().clone();
-                let _ = self.registry.write(&id, format!("{yes}\r").as_bytes());
+                let (reg, id) = (self.registry.clone(), self.pty_id.lock().unwrap().clone());
+                std::thread::spawn(move || {
+                    let _ = reg.write(&id, format!("{yes}\r").as_bytes());
+                });
             }
         }
     }
