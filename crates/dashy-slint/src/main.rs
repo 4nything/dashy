@@ -1597,6 +1597,9 @@ impl Model {
     fn push_appearance_props(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
         ui.set_term_font_px(self.prefs.term_font_px.round() as i32);
+        // The font choice applies to the whole UI, not just terminals (a file path can't name a family).
+        let f = self.prefs.font.trim();
+        ui.set_ui_font(if f.is_empty() || f.contains(['\\', '/']) { "Cascadia Mono".into() } else { f.into() });
         let sel = if self.prefs.font.trim().is_empty() {
             0
         } else {

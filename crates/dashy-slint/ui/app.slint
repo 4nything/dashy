@@ -291,7 +291,7 @@ export component App inherits Window {
     title: "Dashy";
     no-frame: true;
     background: Theme.bg;
-    default-font-family: "Cascadia Mono";
+    default-font-family: root.ui-font;
     min-width: 900px;
     min-height: 560px;
     preferred-width: 1200px;
@@ -316,6 +316,7 @@ export component App inherits Window {
     in-out property <bool> sidebar-collapsed;
     in property <int> group-layout;
     in property <bool> appearance-open;
+    in property <string> ui-font: "Cascadia Mono";
     in property <int> term-font-px: 15;
     in property <[string]> font-presets;
     in property <int> font-selected;
