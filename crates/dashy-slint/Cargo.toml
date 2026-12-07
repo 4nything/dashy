@@ -6,7 +6,7 @@ build = "build.rs"
 
 [dependencies]
 dashy-core = { path = "../dashy-core" }
-slint = { version = "=1.14", features = ["raw-window-handle-06"] }
+slint = { version = "=1.14", features = ["raw-window-handle-06", "unstable-winit-030"] }
 alacritty_terminal = "0.25"
 fontdue = "0.9"
 arboard = "3"

@@ -5,10 +5,8 @@ mod imp {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, WM_NCLBUTTONDOWN,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW};
+    use slint::winit_030::{winit::window::ResizeDirection as D, WinitWindowAccessor};
 
     fn hwnd(w: &slint::Window) -> Option<HWND> {
         match w.window_handle().window_handle().ok()?.as_raw() {
@@ -17,14 +15,26 @@ mod imp {
         }
     }
 
-    /// Start the native move (ht = 2, caption) or resize (10..=17) loop, like a title bar press.
+    /// Start the native move (ht = 2, caption) or resize (10..=17, the Win32 HT* codes) loop.
+    /// Goes through winit so it also resets the pointer state when the loop ends; posting
+    /// WM_NCLBUTTONDOWN by hand left Slint thinking the button was still pressed.
     pub fn begin_nc(w: &slint::Window, ht: usize) {
-        if let Some(h) = hwnd(w) {
-            unsafe {
-                ReleaseCapture();
-                PostMessageW(h, WM_NCLBUTTONDOWN, ht, 0);
+        crate::dlog::line(&format!("begin native drag/resize ht={ht}"));
+        let dir = match ht {
+            10 => D::West,
+            11 => D::East,
+            12 => D::North,
+            13 => D::NorthWest,
+            14 => D::NorthEast,
+            15 => D::South,
+            16 => D::SouthWest,
+            17 => D::SouthEast,
+            _ => {
+                w.with_winit_window(|win| win.drag_window().ok());
+                return;
             }
-        }
+        };
+        w.with_winit_window(|win| win.drag_resize_window(dir).ok());
     }
 
     pub fn focus(w: &slint::Window) {

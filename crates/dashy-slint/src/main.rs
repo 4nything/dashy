@@ -4,6 +4,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dlog;
 mod fonts;
 mod platform;
 mod prefs;
@@ -1107,6 +1108,7 @@ impl Model {
     // ── menus ─────────────────────────────────────────────────────────────
 
     fn open_menu(&mut self, x: f32, y: f32, items: Vec<(String, String, bool, MenuAct)>) {
+        dlog::line("menu open");
         let Some(ui) = self.ui.upgrade() else { return };
         if items.is_empty() {
             return;
@@ -1124,6 +1126,7 @@ impl Model {
     }
 
     fn close_menu(&mut self) {
+        dlog::line("menu close");
         if let Some(ui) = self.ui.upgrade() {
             ui.set_menu_open(false);
             ui.invoke_focus_main();
@@ -1322,6 +1325,7 @@ impl Model {
     }
 
     fn close_dialog(&mut self) {
+        dlog::line("dialog close");
         self.dlg = None;
         if let Some(ui) = self.ui.upgrade() {
             ui.set_dialog_kind(0);
@@ -1336,6 +1340,7 @@ impl Model {
     }
 
     fn open_app_dialog(&mut self, edit: Option<String>) {
+        dlog::line("dialog open app");
         let name = edit.as_ref().and_then(|id| self.apps.iter().find(|a| a.id == *id)).map(|a| a.name.clone()).unwrap_or_default();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_d_name(name.into());
@@ -1346,6 +1351,7 @@ impl Model {
     }
 
     fn open_service_dialog(&mut self, app: &str, edit: Option<String>) {
+        dlog::line("dialog open service");
         let cfg = edit.as_ref().and_then(|id| self.svc(id)).map(|s| s.cfg.clone());
         let Some(ui) = self.ui.upgrade() else { return };
         let saved = cfg.as_ref().map(|c| c.saved_commands.clone()).unwrap_or_default();
@@ -1378,6 +1384,7 @@ impl Model {
     }
 
     fn open_group_dialog(&mut self, edit: Option<String>) {
+        dlog::line("dialog open group");
         let mut rows: Vec<Option<String>> = vec![];
         let mut heads: Vec<(usize, String)> = vec![];
         for a in &self.apps {
@@ -1801,11 +1808,13 @@ fn main() {
     }
     // The software renderer draws UI text crisper than the default femtovg one
     // at HiDPI. DASHY_RENDERER=femtovg switches back for comparison.
+    dlog::init();
     let renderer = std::env::var("DASHY_RENDERER").unwrap_or_else(|_| "software".into());
     if let Err(e) = slint::BackendSelector::new().backend_name("winit".into()).renderer_name(renderer).select() {
         eprintln!("renderer selection failed, using the default: {e}");
     }
     let app = App::new().unwrap();
+    dlog::watchdog();
     let registry = PtyRegistry::default();
     let rows = Rc::new(VecModel::<SidebarRow>::default());
     let panes_model = Rc::new(VecModel::<PaneView>::default());
@@ -2061,6 +2070,7 @@ fn main() {
         let weak = weak.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
+                dlog::line("settings open");
                 ui.set_appearance_open(true);
             }
         }
@@ -2069,6 +2079,7 @@ fn main() {
         let weak = weak.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
+                dlog::line("settings close");
                 ui.set_appearance_open(false);
                 ui.invoke_focus_main();
             }
