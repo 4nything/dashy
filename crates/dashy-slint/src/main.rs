@@ -2018,15 +2018,19 @@ fn main() {
         move || {
             // The native dialog pumps messages, so it must not run inside `with`.
             let start = weak.upgrade().map(|a| a.get_d_cwd().to_string()).unwrap_or_default();
-            let mut dlg = rfd::FileDialog::new().set_title("Working directory");
-            if std::path::Path::new(&start).is_dir() {
-                dlg = dlg.set_directory(&start);
-            }
-            if let Some(dir) = dlg.pick_folder() {
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_d_cwd(dir.to_string_lossy().to_string().into());
+            // On its own thread: blocking inside the click handler leaves the
+            // window with a stale pressed/hover state once the dialog closes.
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let mut dlg = rfd::FileDialog::new().set_title("Working directory");
+                if std::path::Path::new(&start).is_dir() {
+                    dlg = dlg.set_directory(&start);
                 }
-            }
+                if let Some(dir) = dlg.pick_folder() {
+                    let dir = dir.to_string_lossy().to_string();
+                    let _ = weak.upgrade_in_event_loop(move |ui| ui.set_d_cwd(dir.into()));
+                }
+            });
         }
     });
     app.on_saved_add(|| defer(|m| m.saved_add()));
