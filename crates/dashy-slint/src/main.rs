@@ -743,6 +743,18 @@ impl Model {
 
     fn sync_ui(&mut self) {
         let Some(ui) = self.ui.upgrade() else { return };
+        // Every terminal gets its shell up front (never-spawned panes only, so an exited shell isn't revived).
+        let fresh: Vec<String> = self
+            .apps
+            .iter()
+            .flat_map(|a| a.services.iter())
+            .flat_map(|s| s.panes.iter())
+            .filter(|p| p.generation == 0 && !p.shell_up)
+            .map(|p| p.id.clone())
+            .collect();
+        for id in fresh {
+            self.ensure_for_pane(&id);
+        }
         let mut rows: Vec<SidebarRow> = vec![];
         let mut map: Vec<RowRef> = vec![];
         let blank = SidebarRow {

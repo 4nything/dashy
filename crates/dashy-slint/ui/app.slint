@@ -140,7 +140,7 @@ component Card inherits Rectangle {
     VerticalLayout {
         padding: 20px;
         spacing: 10px;
-        Text { text: root.title; color: Theme.text; font-size: 15px; font-weight: 600; height: 24px; }
+        Text { text: root.title; color: Theme.text; font-size: 15px; height: 24px; }
         @children
     }
 }
@@ -197,6 +197,10 @@ component SideRow inherits Rectangle {
     property <bool> show-b: (k == 0 || k == 4 || k == 1 || k == 2) && hov;
     property <bool> show-c: k == 3 || (k == 0 && hov);
     property <bool> show-d: (k == 0 || k == 1 || k == 2 || k == 4 || k == 5) && hov;
+    property <bool> has-a: k == 0 || k == 1 || k == 2 || k == 4 || k == 5;
+    property <bool> has-b: k == 0 || k == 4 || k == 1 || k == 2;
+    property <bool> has-c: k == 0 || k == 3;
+    property <bool> has-d: k == 0 || k == 1 || k == 2 || k == 4 || k == 5;
     height: (k == 0 || k == 3) ? 28px : (k == 6 ? 24px : 30px);
     border-radius: 6px;
     background: data.selected ? Theme.surface-active : ((hov && k != 3 && k != 6) ? Theme.surface : transparent);
@@ -230,7 +234,6 @@ component SideRow inherits Rectangle {
             text: data.text;
             color: (k == 0 || k == 3 || k == 6) ? Theme.text-faint : (data.selected ? Theme.text : Theme.text-dim);
             font-size: (k == 0 || k == 3 || k == 6) ? 11px : 13px;
-            font-weight: (k == 0 || k == 3 || k == 4) ? 600 : 400;
             letter-spacing: (k == 0 || k == 3) ? 0.8px : 0px;
             font-italic: k == 6;
             vertical-alignment: center;
@@ -240,7 +243,7 @@ component SideRow inherits Rectangle {
         Text { text: data.detail; color: Theme.text-faint; font-size: 10.5px; vertical-alignment: center; }
         ba := IconBtn {
             visible: root.show-a;
-            width: root.show-a ? 22px : 0px;
+            width: root.has-a ? 22px : 0px;
             enabled: (k == 0 || k == 4) ? data.can-a : (data.status != 1 && data.status != 3);
             icon: ((k == 1 || k == 2 || k == 5) && data.running) ? @image-url("../assets/icons/stop.svg") : @image-url("../assets/icons/play.svg");
             fg: ((k == 1 || k == 2 || k == 5) && data.running) ? Theme.danger : Theme.text-dim;
@@ -248,23 +251,23 @@ component SideRow inherits Rectangle {
         }
         bb := IconBtn {
             visible: root.show-b;
-            width: root.show-b ? 22px : 0px;
+            width: root.has-b ? 22px : 0px;
             enabled: (k == 0 || k == 4) ? data.can-b : true;
             icon: (k == 0 || k == 4) ? @image-url("../assets/icons/stop.svg") : (k == 1 ? @image-url("../assets/icons/split.svg") : @image-url("../assets/icons/restart.svg"));
             clicked => { root.b(); }
         }
         bc := IconBtn {
             visible: root.show-c;
-            width: root.show-c ? 22px : 0px;
+            width: root.has-c ? 22px : 0px;
             icon: @image-url("../assets/icons/plus.svg");
             clicked => { root.c(); }
         }
         bd := IconBtn {
             visible: root.show-d;
-            width: root.show-d ? 22px : 0px;
+            width: root.has-d ? 22px : 0px;
             icon: (k == 2 || k == 5) ? @image-url("../assets/icons/close.svg") : @image-url("../assets/icons/more.svg");
             clicked => {
-                if (k == 2 || k == 5) { root.d(); } else { root.menu(bd.absolute-position.x, bd.absolute-position.y + bd.height); }
+                if (k == 2 || k == 5) { root.d(); } else { root.menu(bd.absolute-position.x + bd.width - 230px, bd.absolute-position.y + bd.height); }
             }
         }
     }
@@ -406,7 +409,7 @@ export component App inherits Window {
                     y: (parent.height - self.height) / 2;
                     border-radius: 4px;
                     background: Theme.accent;
-                    Text { text: "D"; color: #ffffff; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    Text { text: "D"; color: #ffffff; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
                 }
                 Text { text: "Dashy"; color: Theme.text-dim; font-size: 12px; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
@@ -526,7 +529,7 @@ export component App inherits Window {
                                 border-radius: 5px;
                                 background: Theme.status-color(root.svc-status);
                             }
-                            Text { text: root.svc-name; color: Theme.text; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                            Text { text: root.svc-name; color: Theme.text; font-size: 16px; vertical-alignment: center; }
                             Text { text: Theme.status-text(root.svc-status); color: Theme.status-color(root.svc-status); font-size: 11px; vertical-alignment: center; }
                             Text { text: root.svc-extra; color: Theme.text-dim; font-size: 11px; vertical-alignment: center; }
                             Text {
@@ -631,7 +634,7 @@ export component App inherits Window {
                                         text: p.title;
                                         color: p.active ? Theme.text : Theme.text-dim;
                                         font-size: 12px;
-                                        font-weight: 600;
+                                       
                                         vertical-alignment: center;
                                     }
                                     Text {
@@ -658,11 +661,11 @@ export component App inherits Window {
                                 clip: true;
                                 // Measured here, not on the Image: the image's own size
                                 // follows the rendered grid, which follows this.
-                                changed width => { root.pane-resized(i, self.width, self.height); }
-                                changed height => { root.pane-resized(i, self.width, self.height); }
+                                changed width => { root.pane-resized(i, self.width - 20px, self.height - 20px); }
+                                changed height => { root.pane-resized(i, self.width - 20px, self.height - 20px); }
                                 Image {
-                                    x: 0px;
-                                    y: 0px;
+                                    x: 10px;
+                                    y: 10px;
                                     // 1 image pixel = 1 physical pixel; without this a
                                     // HiDPI display scales the grid and crops its left edge.
                                     width: self.source.width * 1px / root.scale;
@@ -681,11 +684,11 @@ export component App inherits Window {
                                         } else if (e.kind == PointerEventKind.down) {
                                             fs.focus();
                                             root.pane-activated(i);
-                                            root.pane-pointer(i, 0, self.mouse-x, self.mouse-y);
+                                            root.pane-pointer(i, 0, self.mouse-x - 10px, self.mouse-y - 10px);
                                         } else if (e.kind == PointerEventKind.up) {
-                                            root.pane-pointer(i, 2, self.mouse-x, self.mouse-y);
+                                            root.pane-pointer(i, 2, self.mouse-x - 10px, self.mouse-y - 10px);
                                         } else if (e.kind == PointerEventKind.move) {
-                                            root.pane-pointer(i, 1, self.mouse-x, self.mouse-y);
+                                            root.pane-pointer(i, 1, self.mouse-x - 10px, self.mouse-y - 10px);
                                         }
                                     }
                                     scroll-event(e) => {
@@ -711,7 +714,7 @@ export component App inherits Window {
                 pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.menu-closed(); } }
             }
             Rectangle {
-                x: Math.min(root.menu-x, root.width - self.width - 8px);
+                x: Math.max(8px, Math.min(root.menu-x, root.width - self.width - 8px));
                 y: Math.min(root.menu-y, root.height - self.height - 8px);
                 width: 230px;
                 height: root.menu-items.length * 30px + 8px;
@@ -901,7 +904,7 @@ export component App inherits Window {
                                     text: r.text;
                                     color: r.kind == 0 ? Theme.text-faint : Theme.text;
                                     font-size: r.kind == 0 ? 10.5px : 12.5px;
-                                    font-weight: r.kind == 0 ? 600 : 400;
+                                    
                                     vertical-alignment: center;
                                 }
                                 Text { text: r.detail; color: Theme.text-faint; font-size: 10.5px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; horizontal-alignment: right; }
