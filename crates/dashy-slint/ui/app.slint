@@ -290,6 +290,7 @@ component SideRow inherits Rectangle {
 export component App inherits Window {
     title: "Dashy";
     no-frame: true;
+    icon: @image-url("../assets/icon.png");
     background: Theme.bg;
     default-font-family: root.ui-font;
     min-width: 900px;
@@ -420,13 +421,11 @@ export component App inherits Window {
             HorizontalLayout {
                 padding-left: 12px;
                 spacing: 8px;
-                Rectangle {
-                    width: 16px;
-                    height: 16px;
+                Image {
+                    source: @image-url("../assets/icon.png");
+                    width: 18px;
+                    height: 18px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: 4px;
-                    background: Theme.accent;
-                    Text { text: "D"; color: #ffffff; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
                 }
                 Text { text: "Dashy"; color: Theme.text-dim; font-size: 12px; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
