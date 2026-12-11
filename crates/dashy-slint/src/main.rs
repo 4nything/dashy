@@ -899,6 +899,10 @@ impl Model {
                 for (i, p) in s.panes.iter().enumerate() {
                     let (fx, fw) = (cum / sum, ws[i] / sum);
                     cum += ws[i];
+                    let (frame, cell) = {
+                        let mut t = p.shared.term.lock().unwrap();
+                        (t.render(scale), t.cell_px())
+                    };
                     views.push(PaneView {
                         fx,
                         fw,
@@ -907,9 +911,9 @@ impl Model {
                         status: p.status as i32,
                         active: i == s.active,
                         running: is_running(p.status),
-                        frame: slint::Image::from_rgba8(p.shared.term.lock().unwrap().render(scale)),
-                        cw: p.shared.term.lock().unwrap().cell_px().0,
-                        ch: p.shared.term.lock().unwrap().cell_px().1,
+                        frame: slint::Image::from_rgba8(frame),
+                        cw: cell.0,
+                        ch: cell.1,
                     });
                     view_ids.push(p.id.clone());
                 }
@@ -937,6 +941,10 @@ impl Model {
                 });
                 for (i, s) in members.iter().enumerate() {
                     let Some(p) = s.panes.get(s.active).or(s.panes.first()) else { continue };
+                    let (frame, cell) = {
+                        let mut t = p.shared.term.lock().unwrap();
+                        (t.render(scale), t.cell_px())
+                    };
                     views.push(PaneView {
                         fx: 0.0,
                         fw: 1.0,
@@ -945,9 +953,9 @@ impl Model {
                         status: p.status as i32,
                         active: i == self.group_focus,
                         running: is_running(p.status),
-                        frame: slint::Image::from_rgba8(p.shared.term.lock().unwrap().render(scale)),
-                        cw: p.shared.term.lock().unwrap().cell_px().0,
-                        ch: p.shared.term.lock().unwrap().cell_px().1,
+                        frame: slint::Image::from_rgba8(frame),
+                        cw: cell.0,
+                        ch: cell.1,
                     });
                     view_ids.push(p.id.clone());
                 }
