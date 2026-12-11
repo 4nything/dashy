@@ -142,8 +142,7 @@ impl TermState {
         self.default_px = px;
         self.font_px = px;
         self.measure(self.scale);
-        let (w, h) = self.area;
-        self.resize(w, h, self.scale)
+        None // the UI re-fits cols/rows from the new cell size (see PaneView.cw/ch)
     }
 
     pub fn cols(&self) -> usize { self.term.columns() }
@@ -222,6 +221,21 @@ impl TermState {
         Some((cols, rows))
     }
 
+    /// Cell size in physical px (what the UI divides the pane size by).
+    pub fn cell_px(&self) -> (f32, f32) {
+        (self.cell_w, self.cell_h)
+    }
+
+    /// Fit the grid to an exact column/row count computed by the UI; returns it if it changed.
+    pub fn set_grid(&mut self, cols: usize, rows: usize) -> Option<(usize, usize)> {
+        let (cols, rows) = (cols.max(2), rows.max(1));
+        if cols == self.cols() && rows == self.rows() {
+            return None;
+        }
+        self.term.resize(Size { cols, rows });
+        Some((cols, rows))
+    }
+
     pub fn scroll(&mut self, wheel_dy: f32) {
         // Slint wheel delta is in logical px; ~3 lines per notch (120px).
         let lines = (wheel_dy / 40.0).round() as i32;
@@ -234,8 +248,7 @@ impl TermState {
     pub fn zoom(&mut self, delta: f32) -> Option<(usize, usize)> {
         self.font_px = if delta == 0.0 { self.default_px } else { (self.font_px + delta).clamp(8.0, 40.0) };
         self.measure(self.scale);
-        let (w, h) = self.area;
-        self.resize(w, h, self.scale)
+        None // the UI re-fits cols/rows from the new cell size (see PaneView.cw/ch)
     }
 
     fn point_at(&self, x: f32, y: f32) -> (Point, Side) {
@@ -498,8 +511,10 @@ mod render_tests {
         t.resize(900.0, 500.0, 1.0);
         t.feed(b"keep me");
         let (c0, r0) = (t.cols(), t.rows());
-        let size = t.zoom(-4.0);
-        assert!(size.is_some());
+        t.zoom(-4.0);
+        // The UI re-fits the grid from the new cell size, like pane-grid does.
+        let (cw, ch) = t.cell_px();
+        assert!(t.set_grid((900.0 / cw) as usize, (500.0 / ch) as usize).is_some());
         assert!(t.cols() > c0 && t.rows() > r0);
         let buf = t.render(1.0);
         assert!(ink(&buf, 0, 0, t.cell_w as usize * 7, t.cell_h as usize) > 10);
@@ -514,7 +529,46 @@ mod render_tests {
         assert!(t.resize(0.0, 0.0, 1.0).is_none());
         assert_eq!((t.cols(), t.rows()), (c0, r0));
         t.zoom(-1.0);
+        let (cw, ch) = t.cell_px();
+        t.set_grid((900.0 / cw) as usize, (500.0 / ch) as usize);
         assert!(t.cols() >= c0 && t.rows() >= r0);
+    }
+
+    /// Experiment: real ConPTY, long output at a narrow width, then widen term + PTY.
+    #[test]
+    #[ignore]
+    fn conpty_reflow_experiment() {
+        use dashy_core::pty::SpawnRequest;
+        use std::sync::{Arc, Mutex};
+        let reg = PtyRegistry::default();
+        let term = Arc::new(Mutex::new(TermState::new(reg.clone())));
+        term.lock().unwrap().resize(60.0 * 8.0, 20.0 * 18.0, 1.0);
+        let (c0, r0) = { let t = term.lock().unwrap(); (t.cols(), t.rows()) };
+        eprintln!("start grid {c0}x{r0}");
+        term.lock().unwrap().set_pty_id("exp");
+        let t2 = term.clone();
+        reg.spawn("exp".into(), SpawnRequest { command: "cmd".into(), args: vec![], cwd: "C:\\".into(), env: Default::default(), cols: c0 as u16, rows: r0 as u16 },
+            move |b| t2.lock().unwrap().feed(b), |_| {}).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let long: String = (0..30).map(|i| format!("word{i:02} ")).collect();
+        reg.write("exp", format!("echo {long}\r").as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        let dump = |t: &TermState, label: &str| {
+            eprintln!("--- {label} ({}x{})", t.cols(), t.rows());
+            let g = t.term.grid();
+            for l in 0..t.rows() as i32 {
+                let row: String = (0..t.cols()).map(|c| g[Line(l)][Column(c)].c).collect();
+                let w = if g[Line(l)][Column(t.cols() - 1)].flags.contains(Flags::WRAPLINE) { "~" } else { " " };
+                if !row.trim().is_empty() { eprintln!("{w}|{}", row.trim_end()); }
+            }
+        };
+        dump(&term.lock().unwrap(), "before");
+        let size = term.lock().unwrap().resize(120.0 * 8.0, 20.0 * 18.0, 1.0);
+        eprintln!("resize -> {size:?}");
+        if let Some((c, r)) = size { reg.resize("exp", c as u16, r as u16).unwrap(); }
+        std::thread::sleep(Duration::from_millis(1500));
+        dump(&term.lock().unwrap(), "after");
+        reg.kill_all();
     }
 
     #[test]

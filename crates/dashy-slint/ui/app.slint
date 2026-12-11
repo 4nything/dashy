@@ -32,7 +32,7 @@ export global Theme {
 }
 
 export struct SidebarRow { kind: int, text: string, detail: string, status: int, selected: bool, collapsed: bool, can-a: bool, can-b: bool, running: bool }
-export struct PaneView { title: string, sub: string, status: int, active: bool, running: bool, frame: image, fx: float, fw: float }
+export struct PaneView { title: string, sub: string, status: int, active: bool, running: bool, frame: image, fx: float, fw: float, cw: float, ch: float }
 export struct MenuItem { text: string, hint: string, danger: bool }
 export struct SavedRow { label: string, command: string }
 export struct PickRow { kind: int, text: string, detail: string, checked: bool }
@@ -368,6 +368,7 @@ export component App inherits Window {
     callback pane-activated(int);
     callback key(string, bool, bool, bool);
     callback pane-resized(int, length, length);
+    callback pane-grid(int, int, int);
     callback pane-scrolled(int, float);
     callback pane-pointer(int, int, length, length);
     callback win-drag();
@@ -685,8 +686,13 @@ export component App inherits Window {
                                 clip: true;
                                 // Measured here, not on the Image: the image's own size
                                 // follows the rendered grid, which follows this.
-                                changed width => { root.pane-resized(i, self.width - 20px, self.height - 20px); }
-                                changed height => { root.pane-resized(i, self.width - 20px, self.height - 20px); }
+                                // Grid size derived here from the pane size and the terminal's own cell size
+                                // (physical px), so a zoom or font change always re-fits both columns and rows.
+                                property <int> grid-cols: p.cw > 0 ? Math.max(2, Math.floor((self.width - 20px) / 1px * root.scale / p.cw)) : 0;
+                                property <int> grid-rows: p.ch > 0 ? Math.max(1, Math.floor((self.height - 20px) / 1px * root.scale / p.ch)) : 0;
+                                init => { root.pane-grid(i, self.grid-cols, self.grid-rows); }
+                                changed grid-cols => { root.pane-grid(i, self.grid-cols, self.grid-rows); }
+                                changed grid-rows => { root.pane-grid(i, self.grid-cols, self.grid-rows); }
                                 Image {
                                     x: 10px;
                                     y: 10px;

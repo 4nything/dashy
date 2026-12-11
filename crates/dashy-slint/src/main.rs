@@ -908,6 +908,8 @@ impl Model {
                         active: i == s.active,
                         running: is_running(p.status),
                         frame: slint::Image::from_rgba8(p.shared.term.lock().unwrap().render(scale)),
+                        cw: p.shared.term.lock().unwrap().cell_px().0,
+                        ch: p.shared.term.lock().unwrap().cell_px().1,
                     });
                     view_ids.push(p.id.clone());
                 }
@@ -944,6 +946,8 @@ impl Model {
                         active: i == self.group_focus,
                         running: is_running(p.status),
                         frame: slint::Image::from_rgba8(p.shared.term.lock().unwrap().render(scale)),
+                        cw: p.shared.term.lock().unwrap().cell_px().0,
+                        ch: p.shared.term.lock().unwrap().cell_px().1,
                     });
                     view_ids.push(p.id.clone());
                 }
@@ -962,9 +966,15 @@ impl Model {
         let Some(ui) = self.ui.upgrade() else { return };
         let scale = ui.window().scale_factor();
         let Some(i) = self.view.iter().position(|p| p == pane_id) else { return };
-        let Some(img) = self.find_pane(pane_id).map(|p| p.shared.term.lock().unwrap().render(scale)) else { return };
+        let Some((img, cell)) = self.find_pane(pane_id).map(|p| {
+            let mut t = p.shared.term.lock().unwrap();
+            (t.render(scale), t.cell_px())
+        }) else {
+            return;
+        };
         if let Some(mut row) = self.panes_model.row_data(i) {
             row.frame = slint::Image::from_rgba8(img);
+            (row.cw, row.ch) = cell;
             self.panes_model.set_row_data(i, row);
         }
     }
@@ -2004,6 +2014,19 @@ fn main() {
                 m.redraw_pane(&id);
             });
         }
+    });
+    app.on_pane_grid(|i, cols, rows| {
+        defer(move |m| {
+            if cols < 4 || rows < 2 {
+                return; // layout not settled yet
+            }
+            let Some(id) = m.pane_id_at(i as usize) else { return };
+            let size = m.find_pane(&id).and_then(|p| p.shared.term.lock().unwrap().set_grid(cols as usize, rows as usize));
+            if let (Some((c, r)), Some(pty)) = (size, m.pty_id_of(&id)) {
+                let _ = m.registry.resize(&pty, c as u16, r as u16);
+            }
+            m.redraw_pane(&id);
+        });
     });
     app.on_pane_scrolled(|i, dy| {
         with(|m| {
